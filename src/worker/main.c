@@ -123,7 +123,6 @@ int main(int argc,char **argv)
     n.cache.changed=worker_cache_changed; n.cache.arg=&n;
     signal(SIGPIPE,SIG_IGN); signal(SIGINT,interrupt); signal(SIGTERM,interrupt);
     while(!abort_requested&&!drain_requested){
-        log_set_worker(0);
         log_line("WORKER","Discovering scheduler on UDP %d",n.cfg.discovery_port);
         if(worker_find_scheduler_cancel(&n.cfg,&ep,&drain_requested)!=DISCOVERY_OK){
             if(abort_requested||drain_requested) break;

@@ -139,7 +139,7 @@ int worker_set_state(struct scheduler *s, int id, enum worker_state state)
         return S_BAD_STATE;
 
     // Active worker ko DEAD mark karke jobs orphan nahi kar sakte.
-    // sched_worker_dead() active jobs ko LOST/requeue ke saath handle karta hai.
+    // Recovery module mein LOST/requeue ke saath yeh atomic flow add hoga.
     if (state == DEAD && (w->jobs || w->reserved_jobs))
         return S_BUSY;
     w->state = state;

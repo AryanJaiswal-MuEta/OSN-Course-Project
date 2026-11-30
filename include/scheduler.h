@@ -55,9 +55,6 @@ struct sched_pick {
 // Sirf next candidate dhoondo. Caller reserve karega, phir dobara pick karega.
 int sched_pick_next(const struct scheduler *s,enum sched_policy policy,
                     uint64_t now,struct sched_pick *out);
-// Production pass: har candidate pe fit check, phir zarurat ho toh preemption.
-int sched_dispatch_next(struct scheduler *s,enum sched_policy policy,
-                        uint64_t now,struct sched_pick *out);
 
 struct sched_dep { int id; int group; };
 void sched_note(struct scheduler *s,const char *fmt,...);
@@ -75,8 +72,6 @@ int sched_tick(struct scheduler *s,uint64_t now);
 int sched_cancel(struct scheduler *s,int id,uint64_t now);
 int sched_migrate(struct scheduler *s,int id,uint64_t now);
 int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id);
-int sched_preempt_ordered(struct scheduler *s,int id,uint64_t now,
-                          enum sched_policy policy,int *worker_id);
 int sched_preempt_next(struct scheduler *s,enum sched_policy policy,uint64_t now);
 void sched_refresh_holds(struct scheduler *s);
 int sched_worker_writable(struct scheduler *s,int worker_id,int writable);

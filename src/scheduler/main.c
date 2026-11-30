@@ -133,21 +133,22 @@ static void on_schedule(struct sched_loop *loop,uint64_t now,void *arg)
     for(j=ctx->sched.jobs;j;j=j->next)
         if(sched_job_eligible(&ctx->sched,j)&&sched_quota_skip(&ctx->sched,j))
             sched_note(&ctx->sched,"Job %d skipped: %s holds over 50%% cores while another user waits",j->id,j->req.user);
-    while((err=sched_dispatch_next(&ctx->sched,ctx->policy,now,&pick))==S_OK){
+    sched_preempt_next(&ctx->sched,ctx->policy,now);
+    while((err=sched_pick_next(&ctx->sched,ctx->policy,now,&pick))==S_OK){
         if(ctx->sched.next_run>UINT32_MAX){
-            err=S_ID_LIMIT; break;
+            sched_note(&ctx->sched,"v1 wire execution token range exhausted"); break;
         }
         for(i=0;i<MAX_PEERS;i++)
             if(ctx->peers[i].fd>=0&&!ctx->peers[i].failed&&ctx->peers[i].worker_id==pick.worker_id) break;
         if(i==MAX_PEERS){ sched_worker_dead(&ctx->sched,pick.worker_id,now); continue; }
-        if((err=job_reserve(&ctx->sched,pick.job_id,pick.worker_id,now,&run))!=S_OK) break;
+        if(job_reserve(&ctx->sched,pick.job_id,pick.worker_id,now,&run)!=S_OK) break;
         j=job_find(&ctx->sched,pick.job_id);
         if(server_assign(&ctx->peers[i],j)<0){
             // Queue partial ho sakti hai; whole session fence karke hi reservation chhodo.
             server_close(&ctx->peers[i]);
         }else sched_worker_writable(&ctx->sched,pick.worker_id,0);
     }
-    if(err!=S_NOT_FOUND&&err!=S_NO_RESOURCE) sched_note(&ctx->sched,"Scheduling pass stopped: %s",sched_error(err));
+    if(err==S_NO_RESOURCE) sched_preempt_next(&ctx->sched,ctx->policy,now);
     server_stops(ctx);
     server_follow_finish(ctx);
     server_events_flush(ctx);

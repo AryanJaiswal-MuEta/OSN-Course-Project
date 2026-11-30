@@ -17,7 +17,7 @@ int sched_cache_set(struct scheduler *s,int worker_id,const char *key,int presen
     if(!w) return S_NOT_FOUND;
     if(!key||!key[0]||strnlen(key,CONTENT_LEN)>=CONTENT_LEN||
        (present!=0&&present!=1)) return S_BAD_INPUT;
-    // Prepared SHA identity ka exact string match rakho; inventory linked list hai.
+    // Content identity Member 3 deta hai; yahan string compare hai, hash function nahi.
     for(link=&w->cache;*link;link=&(*link)->next){
         if(strcmp((*link)->key,key)) continue;
         if(!present){ ptr=*link; *link=ptr->next; free(ptr); }

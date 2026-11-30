@@ -43,34 +43,3 @@ int sched_pick_next(const struct scheduler *s,enum sched_policy policy,
     out->worker_id=target->id;
     return S_OK;
 }
-
-int sched_dispatch_next(struct scheduler *s,enum sched_policy policy,
-                        uint64_t now,struct sched_pick *out)
-{
-    struct job *j;
-    const struct worker *w;
-    int rank,prio,worker_id,err,queued=0;
-    if(!s||!out||(policy!=SCHED_FIFO_ORDER&&policy!=SCHED_PRIORITY_ORDER)) return S_BAD_INPUT;
-    *out=(struct sched_pick){0,0};
-    // Priority 1..3 ke andar list already submission order mein hai.
-    // FIFO mein single pass hoga aur aging ordering ko change nahi karegi.
-    for(rank=1;rank<=(policy==SCHED_PRIORITY_ORDER?3:1);rank++){
-        for(j=s->jobs;j;j=j->next){
-            if(!sched_job_eligible(s,j)) continue;
-            prio=policy==SCHED_PRIORITY_ORDER?sched_priority(j,now):j->req.prio;
-            if(policy==SCHED_PRIORITY_ORDER&&prio!=rank) continue;
-            if(sched_quota_skip(s,j)) continue;
-            queued=1;
-            w=sched_fit(s,j);
-            if(w){out->job_id=j->id;out->worker_id=w->id;return S_OK;}
-            // Isi urgent job ka no-fit pehle handle karo. Saari lower-priority
-            // jobs start karne ke baad alag preemption pass lagana galat order hai.
-            if(prio==1&&!j->artifact_pending&&!j->preempt_worker){
-                err=sched_preempt_ordered(s,j->id,now,policy,&worker_id);
-                if(err!=S_OK&&err!=S_NO_RESOURCE&&err!=S_BAD_STATE) return err;
-            }
-            if(policy==SCHED_FIFO_ORDER) return S_NO_RESOURCE;
-        }
-    }
-    return queued?S_NO_RESOURCE:S_NOT_FOUND;
-}

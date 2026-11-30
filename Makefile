@@ -12,10 +12,7 @@ RUNNER = build/worker_runner.o build/worker_files.o build/worker_platform.o
 RUN_HEADERS = include/model.h include/runner.h include/worker_config.h include/worker_loop.h include/worker_discovery.h include/worker_cache.h include/sha256.h include/discovery.h src/worker/internal.h src/worker/node.h
 
 .PHONY: all clean
-all: scheduler worker client
-
-scheduler worker client: %: build/%
-	ln -sf build/$@ $@
+all: build/libscheduler.a build/librunner.a build/scheduler build/worker build/client
 
 build:
 	mkdir -p build
@@ -59,5 +56,4 @@ build/client: src/client/main.c build/worker_discovery.o include/worker_discover
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< build/worker_discovery.o $(COMMON) $(LDFLAGS) -pthread -o $@
 
 clean:
-	rm -f scheduler worker client
 	rm -rf build
