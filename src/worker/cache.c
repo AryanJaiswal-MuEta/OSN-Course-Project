@@ -231,8 +231,8 @@ int worker_cache_end(struct worker_cache *c,struct cache_transfer *t,char *path,
     }
     p=find(c,t->key);
     if(p){
-        // Same identity pe different bytes accept nahi karenge. Hash function
-        // Member 3 ke identity service ka kaam hai; yahan exact byte compare hai.
+        // Digest verify ho gaya; existing key ho toh bytes bhi compare karo.
+        // Kisi active entry ki pins overwrite nahi honi chahiye.
         if(p->size!=t->size) return -1;
         fd=openat(c->fd,t->temp,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         old=openat(c->fd,t->key,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);

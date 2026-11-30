@@ -6,23 +6,26 @@ static int enough(struct resource free_res,struct resource need)
     return free_res.cores>=need.cores&&free_res.ram>=need.ram&&free_res.gpu>=need.gpu;
 }
 
-static int before(const struct job *a,const struct job *b,uint64_t now)
+static int before(const struct job *a,const struct job *b,uint64_t now,enum sched_policy policy)
 {
-    int pa=sched_priority(a,now),pb=sched_priority(b,now);
+    int pa=policy==SCHED_PRIORITY_ORDER?sched_priority(a,now):a->req.prio;
+    int pb=policy==SCHED_PRIORITY_ORDER?sched_priority(b,now):b->req.prio;
     if(pa!=pb) return pa>pb;
     if(a->submit_ms!=b->submit_ms) return a->submit_ms>b->submit_ms;
     return a->id>b->id;
 }
 
-int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id)
+int sched_preempt_ordered(struct scheduler *s,int id,uint64_t now,
+                          enum sched_policy policy,int *worker_id)
 {
     struct job *j=job_find(s,id),*curr,**victims,*temp;
     struct worker *w;
     struct resource free_res;
     size_t n,i,k,take;
-    if(!s||!worker_id) return S_BAD_INPUT;
+    if(!s||!worker_id||(policy!=SCHED_FIFO_ORDER&&policy!=SCHED_PRIORITY_ORDER)) return S_BAD_INPUT;
     if(!j) return S_NOT_FOUND;
-    if(j->artifact_pending||!sched_job_eligible(s,j)||sched_quota_skip(s,j)||sched_priority(j,now)!=1||j->preempt_worker)
+    if(j->artifact_pending||!sched_job_eligible(s,j)||sched_quota_skip(s,j)||
+       (policy==SCHED_PRIORITY_ORDER?sched_priority(j,now):j->req.prio)!=1||j->preempt_worker)
         return S_BAD_STATE;
     if(sched_fit(s,j)) return S_BAD_STATE;
     if(s->job_count>SIZE_MAX/sizeof(*victims)) return S_NO_MEMORY;
@@ -39,7 +42,7 @@ int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id)
         // List chhoti hogi; insertion sort mein global comparator context nahi chahiye.
         for(i=1;i<n;i++){
             temp=victims[i]; k=i;
-            while(k&&before(temp,victims[k-1],now)){ victims[k]=victims[k-1]; k--; }
+            while(k&&before(temp,victims[k-1],now,policy)){ victims[k]=victims[k-1]; k--; }
             victims[k]=temp;
         }
         free_res=worker_free(w);
@@ -65,6 +68,11 @@ int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id)
     return S_NO_RESOURCE;
 }
 
+int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id)
+{
+    return sched_preempt_ordered(s,id,now,SCHED_PRIORITY_ORDER,worker_id);
+}
+
 int sched_preempt_next(struct scheduler *s,enum sched_policy policy,uint64_t now)
 {
     struct job *j;
@@ -72,8 +80,9 @@ int sched_preempt_next(struct scheduler *s,enum sched_policy policy,uint64_t now
     if(!s||(policy!=SCHED_FIFO_ORDER&&policy!=SCHED_PRIORITY_ORDER)) return S_BAD_INPUT;
     for(j=s->jobs;j;j=j->next){
         if(!sched_job_eligible(s,j)||sched_quota_skip(s,j)) continue;
-        if(!j->artifact_pending&&sched_priority(j,now)==1&&!j->preempt_worker&&!sched_fit(s,j)){
-            err=sched_preempt(s,j->id,now,&worker_id);
+        if(!j->artifact_pending&&(policy==SCHED_PRIORITY_ORDER?sched_priority(j,now):j->req.prio)==1&&
+           !j->preempt_worker&&!sched_fit(s,j)){
+            err=sched_preempt_ordered(s,j->id,now,policy,&worker_id);
             if(err!=S_NO_RESOURCE) return err;
             // PRIORITY mein impossible head ke peeche feasible urgent job ho
             // sakti hai. FIFO mein head blocking waise hi preserve karni hai.

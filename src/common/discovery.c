@@ -99,6 +99,13 @@ int discovery_socket(int reuse_address, int broadcast)
         close(fd);
         return -1;
     }
+#ifdef SO_REUSEPORT
+    // Discovery responder ko close ke turant baad same port pe bind karna hai.
+    if(reuse_address&&setsockopt(fd,SOL_SOCKET,SO_REUSEPORT,&yes,sizeof(yes))<0){
+        close(fd);
+        return -1;
+    }
+#endif
     return fd;
 }
 

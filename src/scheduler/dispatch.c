@@ -32,7 +32,9 @@ int job_reserve(struct scheduler *s,int id,int worker_id,uint64_t now,uint64_t *
     j->stop_sent=S_STOP_NONE;
     j->reason[0]='\0';
     *run_id=j->run_id;
-    sched_note(s,"Job %d reserved on worker %d run=%llu",id,worker_id,(unsigned long long)j->run_id);
+    sched_note(s,"Job %d reserved on worker %d run=%llu: idle=%d cached=%d load=%.2f jobs=%zu reserved=%zu; rank=idle/cache/load/jobs migrated_from=%d",
+               id,worker_id,(unsigned long long)j->run_id,!(w->jobs+w->reserved_jobs-1),
+               sched_cached(w,j->content),w->load,w->jobs,w->reserved_jobs-1,j->migrated_from);
     // Pending queue ka slot abhi occupied rakho. Prepare fail hua toh job
     // ko full queue mein reinsert karne ki problem hi nahi aayegi.
     return S_OK;

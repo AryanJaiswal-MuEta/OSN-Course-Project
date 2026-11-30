@@ -1,3 +1,10 @@
-Doxyfile
-Doxyfile.bak
-docs/generated/
+/build/
+/scheduler
+/worker
+/client
+/.local-notes/
+/Questions/
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc

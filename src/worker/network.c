@@ -128,6 +128,7 @@ int worker_message(const struct protocol_message *msg,void *arg)
     if(msg->type==WORKER_READY){
         if(size!=4||n->worker_id||!worker_u32(p)||worker_u32(p)>INT_MAX) return -1;
         n->worker_id=(int)worker_u32(p); n->heartbeat=0;
+        log_set_worker(n->worker_id);
         log_line("WORKER","Registered as worker %d",n->worker_id);
         struct worker_cache_entry *e;
         for(e=n->cache.head;e;e=e->next) e->reported=0;
@@ -330,7 +331,10 @@ void worker_tick(struct worker_loop *loop,uint64_t now,void *arg)
     if(n->lost){ worker_loop_stop(loop); return; }
     if(!n->worker_id){ if(now-n->registered_ms>10000){ n->lost=1; worker_loop_stop(loop); } return; }
     // Liveness/drain control pehle, cache inventory aur bade checkpoint baad mein.
-    if(n->draining&&!n->drain_sent){ if(!worker_send(n,WORKER_DRAIN,NULL,0)) n->drain_sent=1; }
+    if(n->draining&&!n->drain_sent&&!worker_send(n,WORKER_DRAIN,NULL,0)){
+        n->drain_sent=1;
+        log_line("WORKER","Draining initiated locally; finishing active jobs");
+    }
     heartbeat(n,now);
     struct worker_cache_entry *entry;
     size_t sent=0;
@@ -354,7 +358,10 @@ void worker_tick(struct worker_loop *loop,uint64_t now,void *arg)
         t=task(n,j->id,j->run_id,0);
         if(t&&!t->final_queued&&!t->files_removed) checkpoint(n,t,j,now,0);
     }
-    if(n->draining&&n->drain_sent&&!n->tasks&&!loop->runner.head&&!transport_wants_write(&n->trans)) worker_loop_stop(loop);
+    if(n->draining&&n->drain_sent&&!n->tasks&&!loop->runner.head&&!transport_wants_write(&n->trans)){
+        log_line("WORKER","Drain complete (0 active jobs); output sent, exiting gracefully");
+        worker_loop_stop(loop);
+    }
     for(t=n->tasks;t;t=t->next)
         if(!t->assigned&&now-t->created>30000){ n->lost=1; worker_loop_stop(loop); break; }
 }
