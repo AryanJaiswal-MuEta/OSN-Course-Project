@@ -34,6 +34,7 @@ struct client_app
     int follow_job_id;
     uint32_t next_req_id;
     volatile sig_atomic_t running;
+    volatile sig_atomic_t unfollow_pending;
 };
 
 static struct client_app *global_app = NULL;
@@ -45,8 +46,7 @@ static void sigint_handler(int sig)
     if (global_app && global_app->follow_mode)
     {
         global_app->follow_mode = 0;
-        printf("\n[Detached from log stream]\nclient> ");
-        fflush(stdout);
+        global_app->unfollow_pending = 1;
         return;
     }
     if (global_app)
@@ -227,10 +227,28 @@ static int handle_server_packet(const struct protocol_message *msg, void *arg)
         }
         return 0;
     }
+    case LOGS_DATA:
+    {
+        if (msg->payload_len > 12)
+        {
+            const char *out = (const char *)msg->payload + 12;
+            size_t out_len = msg->payload_len - 12;
+            fwrite(out, 1, out_len, stdout);
+            fflush(stdout);
+        }
+        return 0;
+    }
+    case LOGS_END:
+    {
+        if (msg->payload_len > 8)
+            printf("\n%.*s\n", (int)(msg->payload_len - 8),
+                   (const char *)msg->payload + 8);
+        app->follow_mode = 0;
+        break;
+    }
     case JOB_COMPLETE:
     case JOB_FAILED:
     {
-        // async event notification from cluster
         if (msg->payload_len > 0)
             printf("\n[Event] %.*s\n", (int)msg->payload_len, (const char *)msg->payload);
         break;
@@ -256,6 +274,11 @@ static void execute_submit(struct client_app *app, char *args)
     int time_limit = 60;
     int prio = 2;
     int gpu = 0;
+    int group = 0, preemptible = 0;
+    uint32_t every = 0;
+    uint32_t dep_ids[64];
+    unsigned char dep_grp[64];
+    size_t dep_count = 0;
 
     char *token = strtok(args, " \t\r\n");
     if (!token)
@@ -297,53 +320,102 @@ static void execute_submit(struct client_app *app, char *args)
             if (token)
                 gpu = atoi(token);
         }
+        else if (strcmp(token, "-group") == 0)
+        {
+            token = strtok(NULL, " \t\r\n");
+            if (token)
+                group = atoi(token);
+        }
+        else if (strcmp(token, "-preemptible") == 0)
+        {
+            preemptible = 1;
+        }
+        else if (strcmp(token, "-every") == 0)
+        {
+            token = strtok(NULL, " \t\r\n");
+            if (token)
+                every = (uint32_t)atoi(token);
+        }
+        else if (strcmp(token, "-depends-on") == 0)
+        {
+            token = strtok(NULL, " \t\r\n");
+            if (token)
+            {
+                char *save = NULL, *item = strtok_r(token, ",", &save);
+                while (item && dep_count < 64)
+                {
+                    dep_grp[dep_count] = (item[0] == 'g' || item[0] == 'G') ? 1 : 0;
+                    dep_ids[dep_count] = (uint32_t)atoi(dep_grp[dep_count] ? item + 1 : item);
+                    dep_count++;
+                    item = strtok_r(NULL, ",", &save);
+                }
+            }
+        }
     }
 
-    // pack payload matching scheduler format: u16 user + u16 path + 26 bytes resources
-    size_t ulen = strlen(app->username);
-    size_t plen = strlen(path);
-    size_t payload_len = 2 + ulen + 2 + plen + 26;
-    unsigned char *payload = malloc(payload_len);
-    if (!payload)
-    {
-        printf("Out of memory\n");
-        return;
-    }
+        // pack payload matching scheduler format: u16 user + u16 path + 26 bytes resources
+        size_t ulen = strlen(app->username);
+        size_t plen = strlen(path);
+        size_t dep_bytes = dep_count ? (2 + dep_count * 5) : 0;
+        size_t cron_bytes = every ? 4 : 0;
+        size_t payload_len = cron_bytes + 2 + ulen + 2 + plen + 26 + dep_bytes;
+        unsigned char *payload = malloc(payload_len);
+        if (!payload)
+        {
+            printf("Out of memory\n");
+            return;
+        }
 
-    unsigned char *p = payload;
-    put16(p, (uint16_t)ulen);
-    p += 2;
-    memcpy(p, app->username, ulen);
-    p += ulen;
+        unsigned char *p = payload;
+        if (every)
+        {
+            put32(p, every);
+            p += 4;
+        }
+        put16(p, (uint16_t)ulen);
+        p += 2;
+        memcpy(p, app->username, ulen);
+        p += ulen;
 
-    put16(p, (uint16_t)plen);
-    p += 2;
-    memcpy(p, path, plen);
-    p += plen;
+        put16(p, (uint16_t)plen);
+        p += 2;
+        memcpy(p, path, plen);
+        p += plen;
 
-    put32(p, (uint32_t)cores);
-    p += 4;
-    put64(p, (uint64_t)ram);
-    p += 8;
-    put32(p, (uint32_t)gpu);
-    p += 4;
-    put32(p, (uint32_t)time_limit);
-    p += 4;
-    *p++ = (unsigned char)prio;
-    put32(p, (uint32_t)0); // group default 0
-    p += 4;
-    *p++ = (unsigned char)0; // preemptible default 0
+        put32(p, (uint32_t)cores);
+        p += 4;
+        put64(p, (uint64_t)ram);
+        p += 8;
+        put32(p, (uint32_t)gpu);
+        p += 4;
+        put32(p, (uint32_t)time_limit);
+        p += 4;
+        *p++ = (unsigned char)prio;
+        put32(p, (uint32_t)group);
+        p += 4;
+        *p++ = (unsigned char)preemptible;
+        if (dep_count)
+        {
+            put16(p, (uint16_t)dep_count);
+            p += 2;
+            for (size_t i = 0; i < dep_count; i++)
+            {
+                *p++ = dep_grp[i];
+                put32(p, dep_ids[i]);
+                p += 4;
+            }
+        }
 
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = JOB_SUBMIT;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = (const void *)payload;
-    pmsg.payload_len = payload_len;
+        struct protocol_message pmsg;
+        memset(&pmsg, 0, sizeof(pmsg));
+        pmsg.type = every ? CRON_SUBMIT : JOB_SUBMIT;
+        pmsg.request_id = ++app->next_req_id;
+        pmsg.payload = (const void *)payload;
+        pmsg.payload_len = payload_len;
 
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-    free(payload);
+        transport_queue(&app->trans, &pmsg);
+        transport_flush(&app->trans);
+        free(payload);
 }
 
 /** send status query packet for job id */
@@ -410,7 +482,7 @@ static void execute_logs(struct client_app *app, char *args)
 
     struct protocol_message pmsg;
     memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = JOB_OUTPUT;
+    pmsg.type = LOGS_QUERY;
     pmsg.request_id = ++app->next_req_id;
     pmsg.payload = (const void *)payload;
     pmsg.payload_len = sizeof(payload);
@@ -467,6 +539,28 @@ static void execute_migrate(struct client_app *app, char *args)
     transport_flush(&app->trans);
 }
 
+static void execute_crons(struct client_app *app)
+{
+    struct protocol_message pmsg = {CRONS_QUERY, ++app->next_req_id, NULL, 0};
+    transport_queue(&app->trans, &pmsg);
+    transport_flush(&app->trans);
+}
+
+static void execute_cancel_cron(struct client_app *app, char *args)
+{
+    char *token = strtok(args, " \t\r\n");
+    unsigned char payload[4];
+    if (!token)
+    {
+        printf("Usage: cancel-cron <cron_id>\n");
+        return;
+    }
+    put32(payload, (uint32_t)atoi(token));
+    struct protocol_message pmsg = {CRON_CANCEL, ++app->next_req_id, (const void *)payload, 4};
+    transport_queue(&app->trans, &pmsg);
+    transport_flush(&app->trans);
+}
+
 /** print help menu with available commands */
 static void print_help(void)
 {
@@ -477,6 +571,8 @@ static void print_help(void)
            "  logs <job_id> [-f]\n"
            "  cancel <job_id>\n"
            "  migrate <job_id>\n"
+           "  crons\n"
+           "  cancel-cron <cron_id>\n"
            "  help\n"
            "  exit / quit\n");
 }
@@ -525,6 +621,14 @@ static void process_cli_command(struct client_app *app, char *line)
         print_help();
         printf("client> ");
         fflush(stdout);
+    }
+    else if (strcmp(cmd, "crons") == 0)
+    {
+        execute_crons(app);
+    }
+    else if (strcmp(cmd, "cancel-cron") == 0)
+    {
+        execute_cancel_cron(app, rest);
     }
     else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
     {
@@ -638,6 +742,21 @@ int main(int argc, char **argv)
 
     while (app.running)
     {
+        if (app.unfollow_pending)
+        {
+            unsigned char ubuf[4];
+            struct protocol_message umsg = {0};
+            app.unfollow_pending = 0;
+            put32(ubuf, (uint32_t)app.follow_job_id);
+            umsg.type = LOGS_UNFOLLOW;
+            umsg.request_id = ++app.next_req_id;
+            umsg.payload = (const void *)ubuf;
+            umsg.payload_len = sizeof(ubuf);
+            transport_queue(&app.trans, &umsg);
+            transport_flush(&app.trans);
+            printf("\n[Detached from log stream]\nclient> ");
+            fflush(stdout);
+        }
         pfds[0].fd = STDIN_FILENO;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
