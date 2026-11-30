@@ -45,7 +45,14 @@ enum protocol_type
     EXEC_END = 24,
     EXEC_REFERENCE = 25,
     EXEC_MISS = 26,
-    JOB_OUTPUT = 27
+    JOB_OUTPUT = 27,
+    LOGS_QUERY = 28,
+    LOGS_UNFOLLOW = 29,
+    LOGS_DATA = 30,
+    LOGS_END = 31,
+    CRON_SUBMIT = 32,
+    CRONS_QUERY = 33,
+    CRON_CANCEL = 34
 };
 
 /** Standardized error codes carried in protocol error responses. */

@@ -3,6 +3,7 @@
 #include "scheduler_loop.h"
 #include "scheduler_service.h"
 #include "transport.h"
+#include "scheduler_cron.h"
 
 #define MAX_PEERS 256
 struct server;
@@ -10,12 +11,15 @@ struct peer {
     int fd,worker_id,failed;
     char user[USER_LEN];
     uint64_t connected_ms;
+    int follow_id;
+    uint64_t follow_request;
     struct transport trans;
     struct server *ctx;
 };
 struct server {
     struct scheduler sched;
     struct sched_service svc;
+    struct sched_crons crons;
     struct sched_loop loop;
     enum sched_policy policy;
     int port,listen_fd,udp_fd;
@@ -32,4 +36,8 @@ int server_assign(struct peer *p,struct job *j);
 void server_stops(struct server *ctx);
 void server_close(struct peer *p);
 void server_log(const char *msg,void *arg);
+int server_reply(struct peer *p,uint64_t req,int err,int id,const char *text);
+int server_services(struct peer *p,const struct protocol_message *msg,uint64_t now);
+void server_follow_output(struct server *ctx,const struct job *j,const void *buf,size_t size);
+void server_follow_finish(struct server *ctx);
 #endif

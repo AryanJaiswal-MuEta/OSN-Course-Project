@@ -89,6 +89,8 @@ static void on_tick(struct sched_loop *loop,uint64_t now,void *arg)
     size_t i;
     (void)loop;
     sched_tick(&ctx->sched,now);
+    sched_crons_tick(&ctx->crons,&ctx->svc,now);
+    server_follow_finish(ctx);
     // Heartbeat aata rahe par start/stop ack na aaye toh session fence karo.
     // Timeout pe akeli reservation release karna remote overcommit kara sakta hai.
     for(j=ctx->sched.jobs;j;j=j->next){
@@ -143,6 +145,7 @@ static void on_schedule(struct sched_loop *loop,uint64_t now,void *arg)
     }
     if(err==S_NO_RESOURCE) sched_preempt_next(&ctx->sched,ctx->policy,now);
     server_stops(ctx);
+    server_follow_finish(ctx);
     for(i=0;i<MAX_PEERS;i++) if(ctx->peers[i].fd>=0&&ctx->peers[i].failed) server_close(&ctx->peers[i]);
 }
 
@@ -180,6 +183,7 @@ int main(int argc,char **argv)
     ctx->policy=!strcmp(argv[2],"FIFO")?SCHED_FIFO_ORDER:SCHED_PRIORITY_ORDER;
     for(i=0;i<MAX_PEERS;i++) ctx->peers[i].fd=-1;
     sched_init(&ctx->sched); ctx->sched.event=server_log;
+    sched_crons_init(&ctx->crons);
     sched_service_init(&ctx->svc,&ctx->sched,changed,NULL,ctx);
     if(sched_loop_init(&ctx->loop,&ctx->sched,&hooks,ctx)<0) goto done;
     ctx->listen_fd=socket(AF_INET,SOCK_STREAM,0);
@@ -200,6 +204,6 @@ done:
     for(i=0;i<MAX_PEERS;i++) if(ctx->peers[i].fd>=0) server_close(&ctx->peers[i]);
     if(ctx->listen_fd>=0) close(ctx->listen_fd);
     if(ctx->udp_fd>=0) close(ctx->udp_fd);
-    sched_loop_free(&ctx->loop); sched_free(&ctx->sched); free(ctx);
+    sched_loop_free(&ctx->loop); sched_crons_free(&ctx->crons); sched_free(&ctx->sched); free(ctx);
     return err;
 }
