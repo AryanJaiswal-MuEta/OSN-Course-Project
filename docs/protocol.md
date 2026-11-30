@@ -1,6 +1,6 @@
 ### This markdown file is the documentation for the protocol used in the given codebase.It will include the bytes breakdown of protocol messages, their structure, and any relevant details for other team members to interact with the protocol effectively.
 
-Current scheduler extensions: see [logs/cron messages 28–34](logs-cron-client-contract.md), [worker messages 22–27](worker-integration.md), and [scheduler messages 8–21](scheduler-integration.md). Header layouts below remain unchanged.
+The shared message types are defined in [include/protocol.h](../include/protocol.h). See the [logs and cron contract](logs-cron-client-contract.md) for client messages 28-34. The frame header described below is shared by all message types.
 
 
 ## 1. Design Rules

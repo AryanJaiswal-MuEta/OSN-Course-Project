@@ -14,7 +14,7 @@ Everything is written in C, using TCP for communication and UDP broadcast to fin
 
 ## Getting started
 
-You'll need a C11 compiler and Make. Use Linux or WSL Ubuntu; the code also includes macOS support, but a native Mac test is still pending. Python 3 is needed for the tests. If you're on Windows, run the programs through WSL or use the Docker setup below.
+You'll need a C11 compiler and Make. Use Linux or WSL Ubuntu; the code also includes macOS support, but a native Mac run is still pending. If you're on Windows, run the programs through WSL.
 
 From the project directory, build all three programs:
 
@@ -145,20 +145,13 @@ crons
 
 The first copy is created immediately. Later copies can start even if an earlier copy is still running. Recurring templates have their own IDs, separate from job IDs. `cancel-cron` stops future copies; it leaves already-created jobs alone.
 
-### Try checkpoint migration
+### Checkpoint migration
 
-Build the sample counter:
+For a program to resume after migration, it needs to save its progress. Read and write a file named `state` inside `OSN_CHECKPOINT_DIR`, using a temporary file followed by rename when publishing an update. The worker checks for changes roughly every 500 ms. Checkpoint files can be up to 512 KiB.
 
-```sh
-make build/counter
-pwd
-```
+Submit your checkpoint-capable executable, then use `migrate <job_id>` while it is running. If you're following its logs, open another client with the same username to send the migration command. The worker allows two seconds for the program to stop after SIGTERM before using SIGKILL. The saved state is restored before the program starts on its destination worker.
 
-Use the directory printed by `pwd` to submit the full path to `build/counter`. The counter prints its progress and saves a small checkpoint as it runs.
-
-Follow its logs in one client, then run `migrate <job_id>` in another client with the same username. It should print `resume=N` when it restarts and continue towards 50.
-
-For your own program, read and write a file named `state` inside `OSN_CHECKPOINT_DIR`. Publish updates using a temporary file followed by rename. The worker checks for changes roughly every 500 ms. Checkpoint files can be up to 512 KiB. Programs without checkpoint support restart from the beginning.
+Programs without checkpoint support restart from the beginning. Migration prefers another suitable worker, but can restart on the source worker if no other one qualifies.
 
 ## What happens behind the scenes
 
@@ -174,52 +167,21 @@ To shut down a worker gently, type `drain` in its terminal or press Ctrl+C. It s
 
 If the connection drops, the client rediscovers the scheduler and logs in again. It doesn't replay unanswered commands, since a submission may already have been accepted. Check the existing job's status before submitting it again. Workers stop and reap old local jobs before reconnecting.
 
-## Running the tests
+## Rebuild and clean up
 
-Python 3 is needed for the test scripts. Run the suites in order:
-
-```sh
-make test test-worker test-worker-discovery test-cli
-sudo make stress-cli
-```
-
-These cover scheduling, dependencies, recurring jobs, output, limits, cache behavior, checkpoints, migration, worker failures and every client command. The stress tests use real client processes and also exercise queue limits, malformed connections and slow readers.
-
-Use Docker or root mode for the large stress suite: the worker's process limit of 64 is shared per user, and a non-root worker can otherwise share that limit with the test clients. Avoid running separate local suites at the same time, since their job IDs can reuse the same temporary directories.
-
-### Test the two-laptop setup with Docker
-
-With Docker running in Linux-container mode, run these commands from the project directory:
+To rebuild after changing the code:
 
 ```sh
-docker compose up -d --build
-docker compose exec -T laptop-a python3 tests/test_client_cli.py --external
-python3 tests/test_docker_faults.py
+make all
 ```
 
-On Windows, use `python` instead of `python3` for the last command if needed.
-
-This creates two containers with separate filesystems and caches. A runs the scheduler, clients and a one-core worker; B runs a two-core worker. The tests check remote executable transfer, migration, all client commands and 256 jobs submitted by 32 concurrent clients. The fault test pauses B to check recovery, then checks graceful draining.
-
-To run the full regression and stress suite in a disposable container:
+To remove generated binaries and object files:
 
 ```sh
-docker run --rm --init osn-validation:local make test test-worker test-worker-discovery test-cli stress-cli
+make clean
 ```
 
-To explore the running cluster yourself:
-
-```sh
-docker compose exec laptop-a ./build/client -user aryan
-```
-
-When you're finished:
-
-```sh
-docker compose down
-```
-
-The Docker tests simulate two machines on one physical laptop. Native macOS and a real two-laptop/hotspot test are still pending. The [test report](docs/release-validation.md) has the measured results and the remaining validation limits.
+The scheduler, worker and client build from the source files in this repository. Native macOS and a real two-laptop/hotspot run still need to be checked separately.
 
 ## Finding your way around the repo
 
@@ -229,11 +191,10 @@ The Docker tests simulate two machines on one physical laptop. Native macOS and 
 | `src/worker/` | Process execution, limits, output, checkpoints and cache. |
 | `src/client/` | Interactive commands, events and log following. |
 | `src/common/` and `include/` | Shared communication code, models and interfaces. |
-| `tests/` and `tools/` | Tests, sample workloads and development utilities. |
-| `docs/` | Protocol details, integration notes and test results. |
+| `docs/` | Protocol and client message documentation. |
 
-For the final repository, keep **all of `src/`, `include/`, the Makefile and this README together**. Keep the tests and Docker files too so someone else can reproduce the checks. Generated binaries in `build/`, Python caches, screenshots and local planning notes don't need to be submitted.
+For the final repository, keep **all of `src/`, `include/`, the Makefile and this README together**, along with the documentation in `docs/`. Generated binaries in `build/`, screenshots and local planning notes don't need to be submitted.
 
 A few practical limits: scheduler jobs, recurring templates, logs and checkpoints are held in memory and are lost on scheduler restart. Worker executable caches remain while their cache directory exists. Login uses a username without a password, so this setup is intended for a trusted course/lab network.
 
-For implementation details, see the [protocol guide](docs/protocol.md), [logs and cron contract](docs/logs-cron-client-contract.md), and [executable transfer and events guide](docs/artifact-events-handoff.md). Older dated notes describe earlier stages of the project.
+For message formats, see the [protocol guide](docs/protocol.md) and [logs and cron contract](docs/logs-cron-client-contract.md).
