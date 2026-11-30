@@ -51,7 +51,7 @@ void server_close(struct peer *p)
     sched_loop_request(&ctx->loop);
 }
 
-static int reply(struct peer *p,uint64_t req,int err,int id,const char *text)
+int server_reply(struct peer *p,uint64_t req,int err,int id,const char *text)
 {
     unsigned char buf[32768];
     size_t n=strlen(text);
@@ -61,6 +61,7 @@ static int reply(struct peer *p,uint64_t req,int err,int id,const char *text)
     return server_queue(p,SCHED_REPLY,req,buf,n+10);
 }
 
+#define reply server_reply
 static int string_field(const unsigned char **ptr,size_t *left,char *out,size_t cap)
 {
     size_t n;
@@ -78,6 +79,12 @@ static int submit(struct peer *p,const struct protocol_message *msg,uint64_t now
     struct job_req req={0};
     struct sched_dep deps[QUEUE_CAP];
     if(!p->user[0]) return S_BAD_STATE;
+    uint32_t every=0;
+    if(msg->type==CRON_SUBMIT){
+        if(left<4) return S_BAD_INPUT;
+        every=wire32(buf); buf+=4; left-=4;
+        if(!every) return S_BAD_INPUT;
+    }
     if(string_field(&buf,&left,req.user,sizeof(req.user))||
        string_field(&buf,&left,req.path,sizeof(req.path))||left<26) return S_BAD_INPUT;
     if(strcmp(req.user,p->user)) return S_BAD_INPUT;
@@ -96,6 +103,10 @@ static int submit(struct peer *p,const struct protocol_message *msg,uint64_t now
             if(buf[0]>1||wire32(buf+1)>INT_MAX) return S_BAD_INPUT;
             deps[i]=(struct sched_dep){(int)wire32(buf+1),buf[0]};
         }
+    }
+    if(msg->type==CRON_SUBMIT){
+        int jid;
+        return sched_cron_add(&p->ctx->crons,&p->ctx->svc,p->user,&req,every,count!=0,now,id,&jid);
     }
     return sched_submit_deps(&p->ctx->svc,p->user,&req,deps,count,now,id);
 }
@@ -171,7 +182,7 @@ int server_message(const struct protocol_message *msg,void *arg)
             if(msg->type==JOB_OUTPUT){
                 if(n<16) goto done;
                 err=sched_output(s,p->worker_id,id,run,wire64(buf+8),buf+16,n-16);
-                if(err==S_OK) return 0;
+                if(err==S_OK){ server_follow_output(p->ctx,j,buf+16,n-16); return 0; }
             }else if(msg->type==EXEC_MISS){
                 if(n<=8||n-8>=CONTENT_LEN||memchr(buf+8,0,n-8)) goto done;
                 char key[CONTENT_LEN]; memcpy(key,buf+8,n-8); key[n-8]=0;
@@ -199,7 +210,10 @@ int server_message(const struct protocol_message *msg,void *arg)
         strcpy(p->user,text); err=S_OK;
         sched_note(s,"Client %s logged in",p->user);
     }else if(p->user[0]){
-        if(msg->type==JOB_SUBMIT) err=submit(p,msg,now,&id);
+        if(msg->type==LOGS_QUERY||msg->type==LOGS_UNFOLLOW||msg->type==CRONS_QUERY||
+           msg->type==CRON_CANCEL||msg->type==JOB_OUTPUT)
+            return server_services(p,msg,now);
+        if(msg->type==JOB_SUBMIT||msg->type==CRON_SUBMIT) err=submit(p,msg,now,&id);
         else if(msg->type==NODES_QUERY&&n==0) return nodes(p,msg->request_id);
         else if((msg->type==STATUS_QUERY||msg->type==JOB_CANCEL||msg->type==JOB_MIGRATE)&&n==4){
             if(wire32(buf)>INT_MAX) goto done;
@@ -221,7 +235,13 @@ int server_message(const struct protocol_message *msg,void *arg)
         }
     }
 done:
+    server_follow_finish(p->ctx);
     if(err==S_OK) sched_loop_request(&p->ctx->loop);
+    if(msg->type==CRON_SUBMIT&&err==S_OK){
+        struct sched_cron *cron=p->ctx->crons.tail;
+        snprintf(text,sizeof(text),"Cron %d created; first Job %d; every %u seconds",id,s->job_tail->id,cron->every);
+        return reply(p,msg->request_id,err,id,text);
+    }
     return reply(p,msg->request_id,err,id,sched_error(err));
 }
 
