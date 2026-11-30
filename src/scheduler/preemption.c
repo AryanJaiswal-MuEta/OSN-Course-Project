@@ -22,7 +22,7 @@ int sched_preempt(struct scheduler *s,int id,uint64_t now,int *worker_id)
     size_t n,i,k,take;
     if(!s||!worker_id) return S_BAD_INPUT;
     if(!j) return S_NOT_FOUND;
-    if(!sched_job_eligible(s,j)||sched_quota_skip(s,j)||sched_priority(j,now)!=1||j->preempt_worker)
+    if(j->artifact_pending||!sched_job_eligible(s,j)||sched_quota_skip(s,j)||sched_priority(j,now)!=1||j->preempt_worker)
         return S_BAD_STATE;
     if(sched_fit(s,j)) return S_BAD_STATE;
     if(s->job_count>SIZE_MAX/sizeof(*victims)) return S_NO_MEMORY;
@@ -72,7 +72,7 @@ int sched_preempt_next(struct scheduler *s,enum sched_policy policy,uint64_t now
     if(!s||(policy!=SCHED_FIFO_ORDER&&policy!=SCHED_PRIORITY_ORDER)) return S_BAD_INPUT;
     for(j=s->jobs;j;j=j->next){
         if(!sched_job_eligible(s,j)||sched_quota_skip(s,j)) continue;
-        if(sched_priority(j,now)==1&&!j->preempt_worker&&!sched_fit(s,j)){
+        if(!j->artifact_pending&&sched_priority(j,now)==1&&!j->preempt_worker&&!sched_fit(s,j)){
             err=sched_preempt(s,j->id,now,&worker_id);
             if(err!=S_NO_RESOURCE) return err;
             // PRIORITY mein impossible head ke peeche feasible urgent job ho

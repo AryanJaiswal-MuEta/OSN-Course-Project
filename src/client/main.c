@@ -246,6 +246,7 @@ static int handle_server_packet(const struct protocol_message *msg, void *arg)
         app->follow_mode = 0;
         break;
     }
+    case CLIENT_EVENT:
     case JOB_COMPLETE:
     case JOB_FAILED:
     {

@@ -83,7 +83,7 @@ int job_can_move(enum job_state from, enum job_state to)
     switch (from)
     {
     case WAITING:
-        return to == QUEUED || to == CANCELLED;
+        return to == QUEUED || to == CANCELLED || to == FAILED;
     case QUEUED:
         return to == RUNNING || to == CANCELLED || to == FAILED || to == LOST;
     case RUNNING:

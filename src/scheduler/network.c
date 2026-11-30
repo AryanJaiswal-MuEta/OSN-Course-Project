@@ -48,6 +48,7 @@ void server_close(struct peer *p)
     // Socket gone => old worker session fenced. Re-register gets a fresh ID.
     if(p->worker_id) sched_worker_dead(&ctx->sched,p->worker_id,sched_now_ms());
     p->worker_id=0;
+    p->sending=(struct artifact_send){0};
     sched_loop_request(&ctx->loop);
 }
 
@@ -183,11 +184,8 @@ int server_message(const struct protocol_message *msg,void *arg)
                 if(n<16) goto done;
                 err=sched_output(s,p->worker_id,id,run,wire64(buf+8),buf+16,n-16);
                 if(err==S_OK){ server_follow_output(p->ctx,j,buf+16,n-16); return 0; }
-            }else if(msg->type==EXEC_MISS){
-                if(n<=8||n-8>=CONTENT_LEN||memchr(buf+8,0,n-8)) goto done;
-                char key[CONTENT_LEN]; memcpy(key,buf+8,n-8); key[n-8]=0;
-                err=sched_cache_set(s,p->worker_id,key,0);
-                sched_note(s,"Job %d worker %d cache miss; artifact service must resend full bytes",id,p->worker_id);
+            }else if(msg->type==EXEC_MISS||msg->type==EXEC_READY){
+                err=artifact_reply(p,msg);
             }else if(msg->type==JOB_ACCEPTED&&n==8){
                 err=job_confirm_start(s,id,p->worker_id,run,now);
             }else if(msg->type==JOB_CHECKPOINT){
@@ -247,23 +245,7 @@ done:
 
 int server_assign(struct peer *p,struct job *j)
 {
-    unsigned char buf[PATH_LEN+34],*state;
-    size_t n=strlen(j->req.path);
-    if(j->run_id>UINT32_MAX) return -1;
-    if(j->checkpoint_no){
-        state=malloc(20+j->checkpoint_size);
-        if(!state) return -1;
-        pack32(state,(uint32_t)j->id); pack32(state+4,(uint32_t)j->run_id);
-        pack64(state+8,j->checkpoint_no); pack32(state+16,(uint32_t)j->checkpoint_size);
-        if(j->checkpoint_size) memcpy(state+20,j->checkpoint,j->checkpoint_size);
-        int err=server_queue(p,JOB_RESTORE,0,state,20+j->checkpoint_size);
-        free(state); if(err) return -1;
-    }
-    pack32(buf,(uint32_t)j->id); pack32(buf+4,(uint32_t)j->run_id);
-    pack32(buf+8,(uint32_t)j->req.need.cores); pack64(buf+12,(uint64_t)j->req.need.ram);
-    pack32(buf+20,(uint32_t)j->req.need.gpu); pack32(buf+24,(uint32_t)j->req.time_limit);
-    pack16(buf+28,n); memcpy(buf+30,j->req.path,n); pack32(buf+30+n,0);
-    return server_queue(p,JOB_ASSIGN,0,buf,n+34);
+    return artifact_begin(p,j);
 }
 
 void server_stops(struct server *ctx)

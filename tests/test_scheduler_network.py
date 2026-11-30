@@ -24,10 +24,15 @@ def exact(s, n):
     return data
 
 
-def recv(s):
+def recv_raw(s):
     magic, version, kind, n, request = struct.unpack("!IHHII", exact(s, 16))
     assert (magic, version) == (0x47505436, 1)
     return kind, request, exact(s, n)
+
+def recv(s):
+    while True:
+        msg=recv_raw(s)
+        if msg[0]!=35:return msg
 
 
 def send(s, kind, data=b"", request=1, split=False):

@@ -164,6 +164,7 @@ int worker_message(const struct protocol_message *msg,void *arg)
         strcpy(t->key,t->transfer.key); t->pinned=1; t->cache_wait=0;
         if(n->cache.size>n->cache.limit)
             log_line("WORKER","Cache over budget temporarily; active/new executables remain pinned");
+        if(worker_send(n,EXEC_READY,p,8)) return -1;
     }else if(msg->type==EXEC_REFERENCE){
         if(t->assigned||t->pinned||size<=8||size-8>=CONTENT_LEN||memchr(p+8,0,size-8)) return -1;
         char key[CONTENT_LEN]; memcpy(key,p+8,size-8); key[size-8]=0;
@@ -175,7 +176,10 @@ int worker_message(const struct protocol_message *msg,void *arg)
             memcpy(buf+8,key,strlen(key));
             // Reference miss pe execution start nahi hui; same token pe full bytes mangenge.
             if(worker_send(n,EXEC_MISS,buf,strlen(key)+8)) return -1;
-        }else{ strcpy(t->key,key); t->pinned=1; t->cache_wait=0; }
+        }else{
+            strcpy(t->key,key); t->pinned=1; t->cache_wait=0;
+            if(worker_send(n,EXEC_READY,p,8)) return -1;
+        }
     }else if(msg->type==JOB_ASSIGN){
         if(t->assigned||t->cache_wait||t->transfer.fd>=0||size<34||worker_u32(p+8)>INT_MAX||
            worker_u64(p+12)>LLONG_MAX||worker_u32(p+20)>INT_MAX||worker_u32(p+24)>INT_MAX) return -1;

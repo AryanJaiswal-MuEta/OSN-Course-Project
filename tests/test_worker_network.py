@@ -81,6 +81,8 @@ class Peer:
             self.results[jid, run] = kind, data[34:].decode()
         elif kind == 26:
             self.misses.add(struct.unpack("!II", data[:8]))
+        elif kind == 36:
+            assert len(data)==8
         elif kind == 12:
             self.draining = True
         else:

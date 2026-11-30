@@ -1,6 +1,7 @@
 #ifndef OSN_WORKER_CACHE_H
 #define OSN_WORKER_CACHE_H
 #include "model.h"
+#include "sha256.h"
 
 struct worker_cache_entry {
     char key[CONTENT_LEN];
@@ -21,6 +22,7 @@ struct cache_transfer {
     int fd;
     char temp[80],key[CONTENT_LEN];
     uint64_t size,received;
+    struct sha256 hash;
 };
 int worker_cache_init(struct worker_cache *c,const char *dir,uint64_t limit);
 void worker_cache_free(struct worker_cache *c);

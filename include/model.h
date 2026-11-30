@@ -70,6 +70,7 @@ struct job {
     uint64_t stop_ms;
     int preempt_worker;
     char content[CONTENT_LEN];
+    int artifact_pending;
     unsigned char *output;
     size_t output_size;
     uint64_t output_received;

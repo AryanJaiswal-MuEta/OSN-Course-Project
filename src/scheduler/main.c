@@ -15,11 +15,6 @@
 static struct sched_loop *active;
 static void stop(int sig){ (void)sig; if(active) sched_loop_stop(active); }
 
-void server_log(const char *msg,void *arg)
-{
-    (void)arg;
-    log_line("SCHEDULER","%s",msg);
-}
 static void changed(void *arg){ sched_loop_request(&((struct server *)arg)->loop); }
 
 static void accept_peer(struct server *ctx)
@@ -62,6 +57,11 @@ static void on_io(struct sched_loop *loop,int fd,short events,void *arg)
     int err;
     if(fd==ctx->listen_fd){ if(events&POLLIN) accept_peer(ctx); return; }
     if(fd==ctx->udp_fd){ if(events&POLLIN) discovery(ctx); return; }
+    if(fd==ctx->artifacts.notify[0]){
+        unsigned char buf[128];
+        while(read(fd,buf,sizeof(buf))>0){}
+        sched_loop_request(loop); return;
+    }
     for(i=0;i<MAX_PEERS;i++) if(ctx->peers[i].fd==fd){ p=&ctx->peers[i]; break; }
     if(!p) return;
     if(events&POLLNVAL){ server_close(p); return; }
@@ -75,7 +75,8 @@ static void on_io(struct sched_loop *loop,int fd,short events,void *arg)
         if(err!=TRANSPORT_OK&&err!=TRANSPORT_WOULD_BLOCK){ server_close(p); return; }
     }
     if(p->worker_id){
-        sched_worker_writable(&ctx->sched,p->worker_id,!transport_wants_write(&p->trans));
+        if(artifact_pump(p)<0){ server_close(p); return; }
+        sched_worker_writable(&ctx->sched,p->worker_id,!p->sending.id&&!transport_wants_write(&p->trans));
         if(!transport_wants_write(&p->trans)) sched_loop_request(loop);
     }
     sched_loop_update(loop,fd,POLLIN|(transport_wants_write(&p->trans)?POLLOUT:0));
@@ -119,11 +120,15 @@ static void on_schedule(struct sched_loop *loop,uint64_t now,void *arg)
     size_t i;
     int err;
     (void)loop;
+    artifacts_prepare(ctx,now);
     sched_refresh_holds(&ctx->sched);
     for(i=0;i<MAX_PEERS;i++)
         if(ctx->peers[i].fd>=0&&ctx->peers[i].worker_id)
-            sched_worker_writable(&ctx->sched,ctx->peers[i].worker_id,
-                                  !transport_wants_write(&ctx->peers[i].trans));
+            {
+                if(artifact_pump(&ctx->peers[i])<0){ server_close(&ctx->peers[i]); continue; }
+                sched_worker_writable(&ctx->sched,ctx->peers[i].worker_id,
+                    !ctx->peers[i].sending.id&&!transport_wants_write(&ctx->peers[i].trans));
+            }
     // Quota skips ek pass mein ek baar log karo, har inner pick pe nahi.
     for(j=ctx->sched.jobs;j;j=j->next)
         if(sched_job_eligible(&ctx->sched,j)&&sched_quota_skip(&ctx->sched,j))
@@ -146,6 +151,7 @@ static void on_schedule(struct sched_loop *loop,uint64_t now,void *arg)
     if(err==S_NO_RESOURCE) sched_preempt_next(&ctx->sched,ctx->policy,now);
     server_stops(ctx);
     server_follow_finish(ctx);
+    server_events_flush(ctx);
     for(i=0;i<MAX_PEERS;i++) if(ctx->peers[i].fd>=0&&ctx->peers[i].failed) server_close(&ctx->peers[i]);
 }
 
@@ -182,16 +188,20 @@ int main(int argc,char **argv)
     ctx->listen_fd=ctx->udp_fd=-1; ctx->port=port;
     ctx->policy=!strcmp(argv[2],"FIFO")?SCHED_FIFO_ORDER:SCHED_PRIORITY_ORDER;
     for(i=0;i<MAX_PEERS;i++) ctx->peers[i].fd=-1;
-    sched_init(&ctx->sched); ctx->sched.event=server_log;
+    sched_init(&ctx->sched); ctx->sched.event=server_log; ctx->sched.event_arg=ctx;
     sched_crons_init(&ctx->crons);
     sched_service_init(&ctx->svc,&ctx->sched,changed,NULL,ctx);
     if(sched_loop_init(&ctx->loop,&ctx->sched,&hooks,ctx)<0) goto done;
+    if(artifacts_init(&ctx->artifacts)<0) goto done;
+    if(sched_loop_add(&ctx->loop,ctx->artifacts.notify[0],POLLIN)<0) goto done;
     ctx->listen_fd=socket(AF_INET,SOCK_STREAM,0);
     if(ctx->listen_fd<0) goto done;
     if(setsockopt(ctx->listen_fd,SOL_SOCKET,SO_REUSEADDR,&opt,sizeof(opt))<0||
-       bind_socket(ctx->listen_fd,port)<0||listen(ctx->listen_fd,64)<0) goto done;
+       bind_socket(ctx->listen_fd,port)<0) goto done;
     ctx->udp_fd=discovery_socket(1,0);
     if(ctx->udp_fd<0||bind_socket(ctx->udp_fd,disc)<0) goto done;
+    // TCP listener ready dikhne se pehle discovery bhi bind ho chuki ho.
+    if(listen(ctx->listen_fd,64)<0) goto done;
     if(sched_loop_add(&ctx->loop,ctx->listen_fd,POLLIN)<0||
        sched_loop_add(&ctx->loop,ctx->udp_fd,POLLIN)<0) goto done;
     active=&ctx->loop;
@@ -202,8 +212,10 @@ done:
     if(err) perror("scheduler");
     active=NULL;
     for(i=0;i<MAX_PEERS;i++) if(ctx->peers[i].fd>=0) server_close(&ctx->peers[i]);
+    server_events_flush(ctx);
     if(ctx->listen_fd>=0) close(ctx->listen_fd);
     if(ctx->udp_fd>=0) close(ctx->udp_fd);
+    artifacts_free(&ctx->artifacts);
     sched_loop_free(&ctx->loop); sched_crons_free(&ctx->crons); sched_free(&ctx->sched); free(ctx);
     return err;
 }

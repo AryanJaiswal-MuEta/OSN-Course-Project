@@ -1,5 +1,7 @@
 ### This markdown file is the documentation for the protocol used in the given codebase.It will include the bytes breakdown of protocol messages, their structure, and any relevant details for other team members to interact with the protocol effectively.
 
+**30 November:** [executable readiness and async owner events](artifact-events-handoff.md) adds CLIENT_EVENT=35 (plain text) and EXEC_READY=36 (job:u32 + run:u32). Scheduler now waits for executable readiness before JOB_ASSIGN.
+
 Current scheduler extensions: see [logs/cron messages 28–34](logs-cron-client-contract.md), [worker messages 22–27](worker-integration.md), and [scheduler messages 8–21](scheduler-integration.md). Header layouts below remain unchanged.
 
 

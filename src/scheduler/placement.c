@@ -55,6 +55,7 @@ static int better(const struct worker *w,const struct worker *best,const struct 
 const struct worker *sched_fit(const struct scheduler *s,const struct job *j)
 {
     const struct worker *w,*best=NULL;
+    if(j->artifact_pending) return NULL;
     for(w=s->workers;w;w=w->next){
         if(w->dispatch_blocked||!worker_fits(w,j->req.need)||(w->preempt_for&&w->preempt_for!=j->id)) continue;
         if(j->preempt_worker&&w->id!=j->preempt_worker) continue;

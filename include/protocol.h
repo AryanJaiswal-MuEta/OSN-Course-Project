@@ -52,7 +52,9 @@ enum protocol_type
     LOGS_END = 31,
     CRON_SUBMIT = 32,
     CRONS_QUERY = 33,
-    CRON_CANCEL = 34
+    CRON_CANCEL = 34,
+    CLIENT_EVENT = 35,
+    EXEC_READY = 36
 };
 
 /** Standardized error codes carried in protocol error responses. */

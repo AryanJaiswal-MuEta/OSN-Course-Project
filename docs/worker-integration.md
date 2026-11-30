@@ -1,5 +1,7 @@
 # Member 2 worker handoff — 21 November 2026
 
+**30 November:** [artifact/event integration](artifact-events-handoff.md) now implements scheduler transfer/cache coordination and shared SHA-256 verification, plus worker EXEC_READY before execution. The historical missing-service notes below are superseded for those features.
+
 **22 November follow-up:** [final worker check](member2-final.md) covers per-execution flush barriers, control-message priority, confirmed-exec LRU updates and added regressions.
 
 The production worker now executes assignments and speaks the Member 1 scheduler protocol. This branch is based on the Member 1 scheduler-completion commit; the final team repository needs both sets of changes.

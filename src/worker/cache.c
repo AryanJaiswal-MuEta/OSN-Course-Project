@@ -7,6 +7,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "worker_cache.h"
+#include "sha256.h"
+
+static int digest_key(const char *key)
+{
+    return key&&strlen(key)==64&&strspn(key,"0123456789abcdef")==64;
+}
 
 static int valid(const char *key)
 {
@@ -106,10 +112,12 @@ void worker_cache_free(struct worker_cache *c)
     c->fd=c->lock_fd=-1; c->head=NULL;
 }
 
-int worker_cache_pin(struct worker_cache *c,const char *key,char *path,size_t cap)
+static int pin(struct worker_cache *c,const char *key,char *path,size_t cap,int verify)
 {
     struct worker_cache_entry *p;
     struct stat st;
+    char hex[65];
+    int fd;
     if(!valid(key)) return -1;
     p=find(c,key);
     if(!p) return 1;
@@ -120,8 +128,25 @@ int worker_cache_pin(struct worker_cache *c,const char *key,char *path,size_t ca
         return 1;
     }
     if(strlen(c->dir)+strlen(key)+2>cap) return -1;
+    if(verify&&digest_key(key)){
+        fd=openat(c->fd,key,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        int bad=fd<0||sha256_fd(fd,hex)<0||strcmp(hex,key);
+        if(fd>=0) close(fd);
+        if(bad){
+            // Same-size corruption bhi miss hai. Existing jobs private copy
+            // execute karte hain, isliye damaged cached pathname hata sakte hain.
+            unlinkat(c->fd,key,0);
+            if(!p->pins) forget(c,p);
+            else if(c->changed) c->changed(key,0,c->arg);
+            return 1;
+        }
+    }
     snprintf(path,cap,"%s/%s",c->dir,key); p->pins++;
     return 0;
+}
+int worker_cache_pin(struct worker_cache *c,const char *key,char *path,size_t cap)
+{
+    return pin(c,key,path,cap,1);
 }
 void worker_cache_unpin(struct worker_cache *c,const char *key)
 {
@@ -142,6 +167,7 @@ int worker_cache_begin(struct worker_cache *c,struct cache_transfer *t,const cha
     memset(t,0,sizeof(*t)); t->fd=-1;
     snprintf(t->temp,sizeof(t->temp),".part-%d-%llu",id,(unsigned long long)run);
     strcpy(t->key,key); t->size=size;
+    sha256_init(&t->hash);
     t->fd=openat(c->fd,t->temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0700);
     return t->fd<0?-1:0;
 }
@@ -157,6 +183,9 @@ int worker_cache_write(struct cache_transfer *t,uint64_t off,const void *buf,siz
         done+=(size_t)n;
     }
     t->received+=size;
+    // Receive ke bounded chunks ke saath digest update karo, completion pe
+    // poori large binary dobara read/hash karke heartbeat delay nahi karni.
+    sha256_update(&t->hash,buf,size);
     return 0;
 }
 
@@ -195,6 +224,11 @@ int worker_cache_end(struct worker_cache *c,struct cache_transfer *t,char *path,
     int fd,old,err;
     if(t->fd<0||t->received!=t->size) return -1;
     if(close(t->fd)<0){ t->fd=-1; return -1; } t->fd=-1;
+    if(digest_key(t->key)){
+        char hex[65];
+        sha256_final(&t->hash,hex);
+        if(strcmp(hex,t->key)) return -1;
+    }
     p=find(c,t->key);
     if(p){
         // Same identity pe different bytes accept nahi karenge. Hash function
@@ -224,7 +258,7 @@ int worker_cache_end(struct worker_cache *c,struct cache_transfer *t,char *path,
     }
 pinned:
     t->temp[0]=0;
-    err=worker_cache_pin(c,t->key,path,cap);
+    err=pin(c,t->key,path,cap,0);
     if(!err) worker_cache_evict(c,t->key);
     return err;
 }
