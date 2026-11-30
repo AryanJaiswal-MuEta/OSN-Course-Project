@@ -1,139 +1,195 @@
 # OSN Distributed Compute Cluster
 
-A C/POSIX batch cluster with three programs: a central scheduler, worker nodes that run executables, and an interactive client. Communication uses TCP frames; workers and clients find the scheduler through UDP broadcast.
+This project lets you submit a program and run it on another machine. The scheduler finds a worker with enough resources, sends the executable when needed, and keeps track of its progress. You can check the status, read live output, cancel a job, or move checkpointed work to another worker.
 
-The scheduler supports FIFO or priority scheduling with aging, resource accounting, load/cache-aware placement, dependencies and groups, fair-share quotas, preemption, recurring jobs, worker-loss recovery, output streaming and cooperative checkpoint migration. Registries and cache inventories use linked lists. Transferred executables use SHA-256 content identities.
+There are three programs:
 
-## Build
+| Program | What it does |
+| --- | --- |
+| `scheduler` | Keeps the job queue, chooses workers and tracks jobs. |
+| `worker` | Runs the assigned programs and sends back output, progress and results. |
+| `client` | Gives you the `client>` prompt for submitting and managing jobs. |
 
-Use Linux, WSL Ubuntu, or macOS with a C11 compiler and Make. Python 3 is needed for tests; Docker is optional for the isolated test setup. Native Windows execution is not supported. The tested release environment is Ubuntu 24.04; macOS code paths still need a run on a Mac.
+Everything is written in C, using TCP for communication and UDP broadcast to find the scheduler.
+
+## Getting started
+
+You'll need a C11 compiler and Make. Use Linux or WSL Ubuntu; the code also includes macOS support, but a native Mac test is still pending. Python 3 is needed for the tests. If you're on Windows, run the programs through WSL or use the Docker setup below.
+
+From the project directory, build all three programs:
 
 ```sh
 make all
 ```
 
-This produces `build/scheduler`, `build/worker` and `build/client`, plus the scheduler/runner static libraries. No external cryptographic library is required. Build scheduler, worker and client from the same revision because they share the wire protocol.
+The executables will be in `build/`. Keep the scheduler, worker and client on the same project revision so their protocols match.
 
-## Run on two laptops
+### Try it on one machine first
 
-Connect both laptops to the same LAN/hotspot and allow the chosen TCP port and UDP discovery port. Discovery requires a network that allows broadcast; client/AP isolation can prevent it. Use the same `-discovery-port` for every process in one cluster.
+Open three terminals in the project directory.
 
-On laptop A, start the scheduler:
+**Terminal 1 - start the scheduler:**
 
 ```sh
 ./build/scheduler 8080 PRIORITY
-# Or: ./build/scheduler 8080 FIFO -discovery-port 9998
 ```
 
-On laptop B, start a worker:
+**Terminal 2 - start a worker:**
 
 ```sh
 sudo ./build/worker -cores 2 -ram 1024
 ```
 
-On laptop A, optionally run a local worker, then open the client in another terminal:
+Here, the worker offers 2 cores and 1024 MB of RAM. It reduces those values if they exceed the machine's detected capacity. Using `sudo` allows it to run jobs as `nobody`; without sudo, it prints a warning and runs them as your current user.
+
+**Terminal 3 - open the client:**
 
 ```sh
-sudo ./build/worker -cores 1 -ram 512
 ./build/client -user aryan
 ```
 
-Worker cores/RAM are clamped to detected physical capacity. `-gpu N` advertises logical GPU slots; it does not configure a GPU runtime. Running a worker with sudo enables the required privilege drop to `nobody`. Without root, the worker warns and runs jobs as the invoking user for development.
-
-An explicit IPv4 endpoint is a **fallback** after three discovery attempts of up to two seconds each:
-
-```sh
-sudo ./build/worker 192.168.1.10 8080 -cores 2 -ram 1024 -discovery-port 9999
-./build/client 192.168.1.10 8080 -user aryan -discovery-port 9999
-```
-
-Without discovery or a fallback, startup reports an error and exits after the attempts. A worker that previously found an endpoint retries rediscovery after a lost connection. After disconnection, the client rediscovers/relogs in, and the worker kills/reaps old local jobs before registering again. An unanswered client command has an unknown outcome and is never automatically replayed; check status before resubmitting.
-
-The username is the owner identity, with 1-31 ASCII letters/digits or `_`, `-`, `.`. Omit `-user` to enter it interactively. Multiple sessions with the same username are supported.
-
-## Client commands
-
-A job runs one executable with no extra command-line arguments. Cores and GPUs are scheduler accounting; requesting several cores does not automatically parallelize a program.
+You should see `client>`. Try:
 
 ```text
-submit <path> -cores <n> -ram <MB> -time <sec> -prio <1-3>
-    [-gpu <n>] [-group <id>] [-preemptible]
-    [-depends-on <id,gID,...> | -every <sec>]
 nodes
-status <job_id>
-logs <job_id> [-f]
-cancel <job_id>
-migrate <job_id>
-crons
-cancel-cron <template_id>
-help
-quit / exit
+submit ls -cores 1 -ram 64 -time 5 -prio 2
 ```
 
-`-cores`, `-ram`, `-time` and `-prio` are required. Priority 1 is highest. Cores/RAM/time/group/interval must be positive, GPU may be zero. Duplicate/unknown flags, missing values, malformed numbers and `-every` with dependencies are rejected. Paths containing spaces can be quoted. These are executable paths, not shell expressions.
+The submission returns a job ID. Use that ID in the next commands; for example, if it returns `1`:
 
 ```text
-submit /absolute/path/hello -cores 1 -ram 128 -time 10 -prio 2
-submit true -cores 1 -ram 64 -time 5 -prio 3 -group 7 -preemptible
-submit /absolute/path/next -cores 1 -ram 128 -time 10 -prio 1 -depends-on 1,g7
-submit /absolute/path/report -cores 1 -ram 128 -time 5 -prio 2 -every 10
 status 1
 logs 1
-logs 1 -f
-cancel 1
-migrate 2
-crons
-cancel-cron 1
 ```
 
-Replace example IDs with returned IDs. Group dependencies snapshot existing group members at submission. Failed/cancelled prerequisites cancel dependent jobs. Cron template IDs are separate from job IDs, start at 1, and cancelling a template stops future copies only. The first copy is injected immediately; later copies may overlap.
+You can type `help` at any time to see the available commands.
 
-`nodes` shows worker state, free/total resources, active jobs and load. `status` shows state, owner, worker/run identity, retry count, telemetry, checkpoint information and a reason. `[Event]` notifications arrive while the client is idle; job events go to the owner's connected sessions. Worker availability events are public.
+### Run it across two laptops
 
-`logs` returns the latest 64 KiB of combined stdout/stderr. `logs -f` follows live chunks and ends with `-- Job <id> finished --`. Ctrl+C during follow detaches and restores the prompt; Ctrl+C at the normal prompt exits. Pipe input and EOF are supported, with commands processed in order.
+Build the project on both laptops and connect them to the same LAN or hotspot. Run the scheduler and client on laptop A, and the worker on laptop B, using the commands above. You can also keep a worker running on A.
 
-## Scheduling, execution and recovery
+By default, the worker and client look for the scheduler on UDP port `9999`. Allow that discovery port and the scheduler's TCP port (`8080` in these examples) through your firewall. Some hotspots block communication between connected devices, so check that setting if discovery fails.
 
-FIFO keeps head-of-line blocking. PRIORITY skips non-fitting jobs and improves queued priority every 10 seconds, down to 1. Placement prefers idle workers, then cached content, lower normalized load and fewer jobs. Fair share skips a user above 50% of cluster running cores while an eligible competing user is queued; it is not a hard admission cap. Priority-1 work can preempt eligible lower-priority jobs and hold them until the beneficiary starts.
+You can supply laptop A's IPv4 address as a fallback:
 
-Workers send heartbeats every two seconds. A missed heartbeat marks a worker SUSPECTED; about six seconds without one marks it DEAD. Lost work requeues with a fresh execution token, up to three total worker-loss attempts. Migration and preemption do not consume those attempts. Resources remain reserved until exec/start/stop/session outcomes are confirmed.
+```sh
+sudo ./build/worker 192.168.1.10 8080 -cores 2 -ram 1024
+./build/client 192.168.1.10 8080 -user aryan
+```
 
-Each job uses `/tmp/osn_job_<id>`. Workers apply CPU, address-space and process limits plus a wall-clock timeout. macOS uses sampled memory enforcement where address-space limits are ineffective. Stdout/stderr go to `output.log`, then stream to the scheduler before result reporting and cleanup. `RLIMIT_NPROC=64` is a **per-user** budget shared by that user's jobs; run the large CLI stress suite in Docker/root mode so 64 test clients do not consume a non-root worker's own UID budget.
+Replace `192.168.1.10` with A's actual address. Discovery still runs first: three attempts, each waiting up to two seconds, before using the fallback. If discovery fails at startup and no fallback is available, the program reports an error and exits.
 
-Type `drain` in the worker terminal, or send Ctrl+C/SIGINT, to stop receiving work, finish active jobs and exit. SIGTERM is the immediate abort path. The Docker worker service uses SIGINT for graceful stops.
+To run separate clusters on the same network, choose a different discovery port and pass `-discovery-port <port>` to all three programs. The scheduler also accepts `FIFO` in place of `PRIORITY`.
 
-### Executable transfer and cache
+## Using the client
 
-A readable scheduler-local path containing `/` is snapshotted and hashed in a background thread. The scheduler sends the content once, then uses cache references. A missing/corrupt cache reference triggers verified retransmission on the same execution attempt. Assignment waits for the worker's executable-readiness acknowledgement. Bare PATH commands such as `ls` or `true` execute locally on the selected worker. An unavailable scheduler path falls back to worker-local execution and fails if absent there too.
+### Submit a job
 
-The **scheduler** must be able to read the submitted local file; the client does not upload files. Use binaries built for the worker's OS and CPU architecture. Linux and macOS binaries are not interchangeable.
+A submission needs an executable path, resource limits and a priority:
 
-Each executable is capped at 64 MiB. The worker cache defaults to `/tmp/osn_cache_<uid>` and 512 MiB; configure `OSN_CACHE_DIR` and `OSN_CACHE_SIZE_MB` before starting a worker. Give simultaneous workers on one host distinct cache directories. LRU eviction excludes pinned/in-use entries; a protected entry may temporarily exceed the configured budget. Inventory is scanned and reported after restart.
+```text
+submit /absolute/path/to/program -cores 1 -ram 128 -time 10 -prio 2
+```
 
-### Cooperative checkpoints
+| Flag | Meaning |
+| --- | --- |
+| `-cores <n>` | Required. Number of cores to reserve. |
+| `-ram <MB>` | Required. Memory limit in MB. |
+| `-time <sec>` | Required. Time limit in seconds. |
+| `-prio <1-3>` | Required. Priority: 1 is highest, 3 is lowest. |
+| `-gpu <n>` | Optional. GPU slots to reserve; defaults to 0. |
+| `-group <id>` | Optional. Put the job in a numbered group. |
+| `-preemptible` | Optional. Allow the scheduler to stop and requeue it for higher-priority work. |
+| `-depends-on <ids>` | Optional. Wait for existing jobs or groups, such as `1,g7`. |
+| `-every <sec>` | Optional. Create a recurring job. Cannot be combined with dependencies. |
 
-A participating program receives `OSN_CHECKPOINT_DIR`. It should atomically publish a small `state` file there, and read it on startup to resume. The worker samples changes roughly every 500 ms. The scheduler restores the latest state before binary staging/exec after migration, preemption or worker loss. Migration sends SIGTERM and allows two seconds before SIGKILL. Ordinary executables without checkpoint support restart from the beginning.
+Use positive values for cores, RAM, time, group IDs and intervals. GPU slots may be zero. Put paths containing spaces in quotes. A job runs one executable; the client currently doesn't pass extra arguments or shell expressions to it.
+
+The scheduler must be able to read the file you submit. The client sends its path, not the file itself. Commands such as `ls` and `true` are looked up on the worker. For transferred programs, build a binary that matches the worker's OS and CPU architecture.
+
+### Check progress and manage jobs
+
+| Command | What you get |
+| --- | --- |
+| `nodes` | Connected workers, available resources, active jobs and load. |
+| `status <id>` | Job state, owner, worker, resource usage, checkpoint details and any failure reason. |
+| `logs <id>` | The latest output collected so far. |
+| `logs <id> -f` | Existing output followed by live output until the job finishes. |
+| `cancel <id>` | Cancel a waiting, queued or running job. |
+| `migrate <id>` | Stop a running job and restart it using its latest checkpoint. |
+| `crons` | Your active recurring-job templates. |
+| `cancel-cron <id>` | Stop future runs of a recurring template. |
+| `help` | Show command syntax. |
+| `quit` or `exit` | Close the client. |
+
+While following logs, **Ctrl+C stops following and brings back the prompt**. At the normal prompt, Ctrl+C exits the client. Job output includes both stdout and stderr, with the latest 64 KiB retained by the scheduler.
+
+You'll also see `[Event]` messages as jobs change state, even while you're idle. Jobs belong to the username used at login, so open another client with the same username to manage the same jobs. Usernames can contain 1-31 letters, digits, dots, underscores or hyphens. Leave out `-user` if you'd prefer to enter it at a prompt.
+
+### Dependencies and recurring jobs
+
+To wait for job `1` and the current jobs in group `7`:
+
+```text
+submit /absolute/path/to/next -cores 1 -ram 128 -time 10 -prio 2 -depends-on 1,g7
+```
+
+Group membership is captured when you submit the dependent job. Later additions to that group won't change its dependencies. If a prerequisite fails or is cancelled, its dependent jobs are cancelled too.
+
+To run a program every 10 seconds:
+
+```text
+submit /absolute/path/to/report -cores 1 -ram 128 -time 5 -prio 2 -every 10
+crons
+```
+
+The first copy is created immediately. Later copies can start even if an earlier copy is still running. Recurring templates have their own IDs, separate from job IDs. `cancel-cron` stops future copies; it leaves already-created jobs alone.
+
+### Try checkpoint migration
+
+Build the sample counter:
 
 ```sh
 make build/counter
+pwd
 ```
 
-Submit the absolute path to `build/counter`, follow its progress, then run `migrate <id>` from another client with the same username. The fixture prints `resume=N` and continues towards 50. Checkpoint state is capped at 512 KiB.
+Use the directory printed by `pwd` to submit the full path to `build/counter`. The counter prints its progress and saves a small checkpoint as it runs.
 
-## Tests
+Follow its logs in one client, then run `migrate <job_id>` in another client with the same username. It should print `resume=N` when it restarts and continue towards 50.
 
-Run suites sequentially: separate local scheduler processes can reuse the same `/tmp/osn_job_<id>` paths.
+For your own program, read and write a file named `state` inside `OSN_CHECKPOINT_DIR`. Publish updates using a temporary file followed by rename. The worker checks for changes roughly every 500 ms. Checkpoint files can be up to 512 KiB. Programs without checkpoint support restart from the beginning.
+
+## What happens behind the scenes
+
+- **Scheduling:** FIFO follows submission order and waits if the first job cannot fit. PRIORITY can try another fitting job, and queued jobs improve in priority every 10 seconds. Worker selection prefers idle workers, cached executables, lower load and fewer running jobs.
+- **Sharing resources:** Fair-share scheduling gives other queued users a turn when one user is using more than half the cluster's total cores for running jobs. Priority-1 jobs can preempt eligible jobs marked `-preemptible`.
+- **Worker failures:** Heartbeats arrive every two seconds. A missing worker is first marked SUSPECTED, then DEAD after about six seconds. Affected work is requeued, up to three total worker-loss attempts. Migration and preemption don't use this retry budget.
+- **Execution:** Each job gets `/tmp/osn_job_<id>`, CPU/memory/process limits and a wall-clock timeout. Output is forwarded before the final result and cleanup. Cores and GPU slots are accounting values; reserving them doesn't automatically parallelize a program or configure a GPU runtime.
+- **Caching:** Readable local executables are identified with SHA-256, transferred when needed, and reused from the worker cache. Missing or damaged cached files are sent again. Executables can be up to 64 MiB; the cache defaults to 512 MiB at `/tmp/osn_cache_<uid>`.
+
+Set `OSN_CACHE_DIR` and `OSN_CACHE_SIZE_MB` before starting a worker to change its cache location or budget. Give workers running on the same machine separate cache directories. Files in use are protected from eviction, so the cache can temporarily exceed its budget.
+
+To shut down a worker gently, type `drain` in its terminal or press Ctrl+C. It stops taking new jobs, finishes current work and exits. SIGTERM is the immediate abort option.
+
+If the connection drops, the client rediscovers the scheduler and logs in again. It doesn't replay unanswered commands, since a submission may already have been accepted. Check the existing job's status before submitting it again. Workers stop and reap old local jobs before reconnecting.
+
+## Running the tests
+
+Python 3 is needed for the test scripts. Run the suites in order:
 
 ```sh
 make test test-worker test-worker-discovery test-cli
 sudo make stress-cli
 ```
 
-Unit, protocol, fixture-peer and real-process tests cover policies, quotas, admission capacity, dependencies, cron, heartbeat rescue, preemption, stop barriers, malformed framing, limits, output backpressure, cache repair/LRU, checkpoint restore, migration, drain and every CLI command. `test-cli` also checks reconnect/re-login without submission replay. Stress checks use actual CLI processes, not just direct protocol messages.
+These cover scheduling, dependencies, recurring jobs, output, limits, cache behavior, checkpoints, migration, worker failures and every client command. The stress tests use real client processes and also exercise queue limits, malformed connections and slow readers.
 
-### Docker: isolated two-laptop simulation
+Use Docker or root mode for the large stress suite: the worker's process limit of 64 is shared per user, and a non-root worker can otherwise share that limit with the test clients. Avoid running separate local suites at the same time, since their job IDs can reuse the same temporary directories.
 
-Docker Desktop must use Linux containers. These commands work from the repository root on Windows, Linux or macOS with Docker Compose:
+### Test the two-laptop setup with Docker
+
+With Docker running in Linux-container mode, run these commands from the project directory:
 
 ```sh
 docker compose up -d --build
@@ -141,36 +197,43 @@ docker compose exec -T laptop-a python3 tests/test_client_cli.py --external
 python3 tests/test_docker_faults.py
 ```
 
-On Windows the last command can use `python` instead of `python3`. Laptop A contains the scheduler, one 1-core/512-MB worker and client processes. Laptop B contains a 2-core/1024-MB worker. Containers have separate filesystems, process namespaces, caches and network interfaces on a bridge. No shared job/cache volume or host port publishing is used. The test creates an executable only on A, forces it onto B, migrates checkpointed work, exercises all CLI commands, then submits 256 jobs from 32 concurrent CLI processes. Host-side fault injection pauses B until heartbeat loss, resumes it to verify recovery, and stops it with SIGINT to verify draining.
+On Windows, use `python` instead of `python3` for the last command if needed.
 
-Run the full regression/stress suite in a separate disposable container:
+This creates two containers with separate filesystems and caches. A runs the scheduler, clients and a one-core worker; B runs a two-core worker. The tests check remote executable transfer, migration, all client commands and 256 jobs submitted by 32 concurrent clients. The fault test pauses B to check recovery, then checks graceful draining.
+
+To run the full regression and stress suite in a disposable container:
 
 ```sh
 docker run --rm --init osn-validation:local make test test-worker test-worker-discovery test-cli stress-cli
 ```
 
-For manual interaction:
+To explore the running cluster yourself:
 
 ```sh
 docker compose exec laptop-a ./build/client -user aryan
-docker compose exec laptop-a tail -f /tmp/scheduler.log
-docker compose logs -f laptop-b
+```
+
+When you're finished:
+
+```sh
 docker compose down
 ```
 
-These tests simulate two networked machines on **one physical host**. A real two-laptop/hotspot test and a native macOS run remain separate validation steps. See [release validation](docs/release-validation.md) for the measured run and coverage boundaries.
+The Docker tests simulate two machines on one physical laptop. Native macOS and a real two-laptop/hotspot test are still pending. The [test report](docs/release-validation.md) has the measured results and the remaining validation limits.
 
-## Repository and submission
+## Finding your way around the repo
 
-- `include/`: shared models, protocol and service interfaces.
-- `src/common/`, `src/scheduler/`, `src/worker/`, `src/client/`: production sources.
-- `Makefile`: builds all three executables and test targets.
-- `tests/`, `tools/`: regression tests, controlled workloads and runner utilities.
-- `compose.yaml`, `.dockerignore`, `tests/docker/`: reproducible isolated validation setup.
-- `docs/`: integration contracts and implementation/validation notes. Older dated handoffs describe earlier milestones; this README and the latest release report describe the current integration.
+| Location | Contents |
+| --- | --- |
+| `src/scheduler/` | Scheduling, job tracking and client/worker coordination. |
+| `src/worker/` | Process execution, limits, output, checkpoints and cache. |
+| `src/client/` | Interactive commands, events and log following. |
+| `src/common/` and `include/` | Shared communication code, models and interfaces. |
+| `tests/` and `tools/` | Tests, sample workloads and development utilities. |
+| `docs/` | Protocol details, integration notes and test results. |
 
-For the final team repository, include **all shared headers, all four source directories, the Makefile and README** together. Keep tests and Docker setup so the results are reproducible; they are not runtime dependencies. Do not submit `build/`, `__pycache__/`, local planning notes, screenshots, IDE caches or copied worker job/cache directories. Copying only `include/` and `src/scheduler/` is insufficient for the complete project.
+For the final repository, keep **all of `src/`, `include/`, the Makefile and this README together**. Keep the tests and Docker files too so someone else can reproduce the checks. Generated binaries in `build/`, Python caches, screenshots and local planning notes don't need to be submitted.
 
-The scheduler's jobs, cron templates, retained logs and checkpoints are in memory and do not survive scheduler restart. Worker executable caches survive worker restart while their directory exists. Login uses username ownership without passwords/TLS; this is a trusted course-lab system, and its process limits/privilege drop are not a general hostile-code sandbox.
+A few practical limits: scheduler jobs, recurring templates, logs and checkpoints are held in memory and are lost on scheduler restart. Worker executable caches remain while their cache directory exists. Login uses a username without a password, so this setup is intended for a trusted course/lab network.
 
-Protocol details: [framing and messages](docs/protocol.md), [logs/cron client payloads](docs/logs-cron-client-contract.md), [artifact and owner-event contract](docs/artifact-events-handoff.md).
+For implementation details, see the [protocol guide](docs/protocol.md), [logs and cron contract](docs/logs-cron-client-contract.md), and [executable transfer and events guide](docs/artifact-events-handoff.md). Older dated notes describe earlier stages of the project.
