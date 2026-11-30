@@ -1,6 +1,8 @@
 import socket
 import struct
 import subprocess
+import os
+import tempfile
 import sys
 import time
 
@@ -38,3 +40,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
         nonces.append(packet.unpack(data)[4])
     assert len(set(nonces)) == 3, nonces
 print("PASS discovery response validation and timed fallback")
+
+# Actual worker bhi initial discovery failure pe forever retry nahi karega.
+with tempfile.TemporaryDirectory(prefix="osn_discovery_exit_") as cache, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as silent:
+    silent.bind(("",0))
+    start=time.monotonic()
+    proc=subprocess.run([sys.argv[2],"-cores","1","-ram","128","-discovery-port",str(silent.getsockname()[1])],
+        env=dict(os.environ,OSN_CACHE_DIR=cache),capture_output=True,text=True,timeout=9)
+    assert proc.returncode==1 and "Discovery failed" in proc.stderr,(proc.returncode,proc.stdout,proc.stderr)
+    assert time.monotonic()-start>=5.8
+print("PASS worker exits after three discovery attempts without fallback")

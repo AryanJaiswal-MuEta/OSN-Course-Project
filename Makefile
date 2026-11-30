@@ -123,8 +123,8 @@ test-worker: build/worker build/scheduler build/counter build/stream_fixture bui
 build/test_worker_discovery: tests/test_worker_discovery.c build/worker_discovery.o build/discovery.o $(RUN_HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< build/worker_discovery.o build/discovery.o $(LDFLAGS) -o $@
 
-build/client: src/client/main.c $(COMMON) $(COMMON_HEADERS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(COMMON) $(LDFLAGS) -pthread -o $@
+build/client: src/client/main.c build/worker_discovery.o include/worker_discovery.h $(COMMON) $(COMMON_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< build/worker_discovery.o $(COMMON) $(LDFLAGS) -pthread -o $@
 
 
 
@@ -156,3 +156,18 @@ sanitize:
 
 clean:
 	rm -rf build
+
+# Release CLI fixtures aur commands actual TCP path se verify honge.
+build/release_job: tests/programs/release_job.c | build
+	$(CC) $(CPPFLAGS) $(WORKLOAD_CFLAGS) $< -o $@
+
+.PHONY: test-cli stress-cli
+test-cli: all build/counter build/release_job build/release_output build/release_sleep build/release_fail build/release_limit
+	python3 tests/test_client_cli.py
+	python3 tests/test_client_reconnect.py
+
+stress-cli: all build/counter build/release_job build/release_output build/release_sleep
+	python3 tests/stress_cli.py
+
+build/release_output build/release_limit build/release_fail build/release_sleep: build/release_%: tests/programs/release_job.c | build
+	$(CC) $(CPPFLAGS) $(WORKLOAD_CFLAGS) -DRELEASE_MODE=$(if $(filter output,$*),1,$(if $(filter limit,$*),2,$(if $(filter fail,$*),3,4))) $< -o $@

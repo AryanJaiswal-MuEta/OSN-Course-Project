@@ -307,21 +307,25 @@ int runner_poll(struct runner *r,output_fn output,void *arg)
             }
         }
         check_start(j);
-        // pread se parent ka read position aur child ka write position alag
-        // rehta hai. Ek poll mein bounded chunk, taaki dusri jobs starve na ho.
-        do { n=pread(j->out_fd,buf,sizeof(buf),j->offset); } while(n<0&&errno==EINTR);
-        if(n<0) return -1;
-        if(n>0){
-            if(output&&output(j->id,j->run_id,buf,(size_t)n,arg)==0) j->offset+=n;
-        }else if(j->reaped){
+        // Sirf 16KB/100ms bhejne se 8MB output ke baad completion ~50s late
+        // hoti thi. Per job 256KB ka budget hai; backpressure pe turant ruko,
+        // taaki baaki jobs, cancellation aur heartbeat ko bhi turn mile.
+        for(int chunk=0;chunk<16;chunk++){
+            do { n=pread(j->out_fd,buf,sizeof(buf),j->offset); } while(n<0&&errno==EINTR);
+            if(n<0) return -1;
+            if(n>0){
+                if(!output||output(j->id,j->run_id,buf,(size_t)n,arg)!=0) break;
+                j->offset+=n;
+                continue;
+            }
+            if(!j->reaped) break;
             group_done=1;
 #ifdef __linux__
             do { pid=waitpid(-j->pid,NULL,WNOHANG); }while(pid>0||(pid<0&&errno==EINTR));
             if(pid==0) group_done=0;
 #endif
-            if(!group_done) continue;
-            j->finished=1;
-            count++;
+            if(group_done){j->finished=1;count++;}
+            break;
         }
     }
     return count;

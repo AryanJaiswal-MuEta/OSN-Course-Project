@@ -223,8 +223,8 @@ int server_message(const struct protocol_message *msg,void *arg)
             if(msg->type==JOB_CANCEL) err=sched_cancel_owned(&p->ctx->svc,p->user,id,now);
             else if(msg->type==JOB_MIGRATE) err=sched_migrate_owned(&p->ctx->svc,p->user,id,now);
             else{
-                snprintf(text,sizeof(text),"%s worker=%d run=%llu pending=%d failures=%u ram=%lld peak=%lld faults=%llu cpu=%.3f checkpoint=%llu bytes=%zu age_ms=%llu reason=%s",
-                    job_state_name(j->state),j->worker_id,(unsigned long long)j->run_id,j->dispatch_pending,
+                snprintf(text,sizeof(text),"%s user=%s worker=%d run=%llu pending=%d failures=%u ram=%lld peak=%lld faults=%llu cpu=%.3f checkpoint=%llu bytes=%zu age_ms=%llu reason=%s",
+                    job_state_name(j->state),j->req.user,j->worker_id,(unsigned long long)j->run_id,j->dispatch_pending,
                     j->failures,j->usage.ram,j->usage.peak_ram,(unsigned long long)j->usage.faults,j->usage.cpu_time,
                     (unsigned long long)j->checkpoint_no,j->checkpoint_size,
                     (unsigned long long)(j->checkpoint_no?now-j->checkpoint_ms:0),j->reason);

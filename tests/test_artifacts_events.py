@@ -179,7 +179,7 @@ def real_worker_and_cli():
             kind,_,_=w.recv(c);assert kind==31
             # Actual CLI remains idle after submit; [Event] must arrive without status polling.
             port=c.getpeername()[1]
-            client=subprocess.Popen([CLIENT,'127.0.0.1',str(port),'-user','cli_owner'],
+            client=subprocess.Popen([CLIENT,'127.0.0.1',str(port),'-discovery-port',str(udp),'-user','cli_owner'],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
             def read():
                 while True:

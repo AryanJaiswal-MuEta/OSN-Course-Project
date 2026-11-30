@@ -1,3 +1,7 @@
 Doxyfile
 Doxyfile.bak
 docs/generated/
+# Local build/test output
+/build/
+__pycache__/
+*.pyc

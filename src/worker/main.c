@@ -113,7 +113,7 @@ int main(int argc,char **argv)
     unsigned char reg[18]={0};
     char error[256],default_dir[80];
     const char *dir=getenv("OSN_CACHE_DIR");
-    int status=0,stdin_flags=fcntl(STDIN_FILENO,F_GETFL);
+    int status=0,had_endpoint=0,stdin_flags=fcntl(STDIN_FILENO,F_GETFL);
     n.fd=-1;
     if(worker_config_parse(argc,argv,&n.cfg,error,sizeof(error))<0){ fprintf(stderr,"%s\n",error); return 1; }
     if(worker_capacity_detect(&physical)<0||worker_capacity_limit(&n.cfg,physical,error,sizeof(error))<0){ perror("worker capacity"); return 1; }
@@ -126,9 +126,13 @@ int main(int argc,char **argv)
         log_line("WORKER","Discovering scheduler on UDP %d",n.cfg.discovery_port);
         if(worker_find_scheduler_cancel(&n.cfg,&ep,&drain_requested)!=DISCOVERY_OK){
             if(abort_requested||drain_requested) break;
+            // Pehli startup pe na discovery na fallback mila toh clear error
+            // deke exit karo. Purana session tootne pe rediscovery retry chalegi.
+            if(!had_endpoint){ fprintf(stderr,"Discovery failed; no scheduler endpoint available\n"); status=1; break; }
             log_line("WORKER","Discovery failed; retrying");
             poll(NULL,0,500); continue;
         }
+        had_endpoint=1;
         if(abort_requested||drain_requested) break;
         log_line("WORKER","%s %s:%d",ep.used_fallback?"Fallback":"Discovered",ep.ip,ep.port);
         n.fd=connect_to(&ep);

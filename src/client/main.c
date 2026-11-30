@@ -1,814 +1,356 @@
-/**
- * @file main.c
- * @brief Interactive client CLI to submit jobs, check status and talk to scheduler
- */
-
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <errno.h>
-#include <netinet/in.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
-
-#include "discovery.h"
 #include "protocol.h"
 #include "transport.h"
+#include "worker_discovery.h"
 
-#define DEFAULT_DISCOVERY_PORT 9999
-#define MAX_CMD_LEN 1024
-#define USERNAME_LEN 32
-
-/** holds client state, socket fd, buffers and logged in username */
-struct client_app
-{
-    int server_fd;
+#define MAX_LINE 4096
+struct client {
     struct transport trans;
-    char username[USERNAME_LEN];
-    int logged_in;
-    int follow_mode;
-    int follow_job_id;
-    uint32_t next_req_id;
-    volatile sig_atomic_t running;
-    volatile sig_atomic_t unfollow_pending;
+    struct worker_config cfg;
+    char user[32],line[MAX_LINE];
+    size_t len,log_left;
+    int fd,logged,pending_type,eof,discard,broken,log_terminal;
+    uint32_t seq,pending,log_req,log_job;
+    uint64_t deadline;
+    volatile sig_atomic_t follow;
 };
+static volatile sig_atomic_t stop,detach;
+static struct client *active;
 
-static struct client_app *global_app = NULL;
-
-/** handle ctrl+c so if following logs it only stops following, not quit whole client */
-static void sigint_handler(int sig)
+static void interrupted(int sig)
 {
-    (void)sig;
-    if (global_app && global_app->follow_mode)
-    {
-        global_app->follow_mode = 0;
-        global_app->unfollow_pending = 1;
-        return;
-    }
-    if (global_app)
-        global_app->running = 0;
+    if(sig==SIGINT&&active&&active->follow) detach=1;
+    else stop=1;
 }
-
-/** put16/put32/put64 helps in encoding integers in big endian order */
-static void put16(unsigned char *p, uint16_t value)
+static void put16(unsigned char *p,uint16_t n){ p[0]=(unsigned char)(n>>8);p[1]=(unsigned char)n; }
+static void put32(unsigned char *p,uint32_t n){ for(int i=3;i>=0;i--){p[i]=(unsigned char)n;n>>=8;} }
+static void put64(unsigned char *p,uint64_t n){ for(int i=7;i>=0;i--){p[i]=(unsigned char)n;n>>=8;} }
+static uint16_t get16(const unsigned char *p){ return (uint16_t)((p[0]<<8)|p[1]); }
+static uint32_t get32(const unsigned char *p){ return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]; }
+static int number(const char *s,uint64_t min,uint64_t max,uint64_t *out)
 {
-    p[0] = (unsigned char)(value >> 8);
-    p[1] = (unsigned char)value;
+    char *end;
+    unsigned long long n;
+    if(!s||!*s) return 0;
+    for(const char *p=s;*p;p++) if(*p<'0'||*p>'9') return 0;
+    errno=0;n=strtoull(s,&end,10);
+    if(errno||*end||n<min||n>max) return 0;
+    *out=n;return 1;
 }
-
-static void put32(unsigned char *p, uint32_t value)
+static int username(const char *s)
 {
-    p[0] = (unsigned char)(value >> 24);
-    p[1] = (unsigned char)(value >> 16);
-    p[2] = (unsigned char)(value >> 8);
-    p[3] = (unsigned char)value;
-}
-
-static void put64(unsigned char *p, uint64_t value)
-{
-    for (int i = 7; i >= 0; i--)
-    {
-        p[i] = (unsigned char)value;
-        value >>= 8;
-    }
-}
-
-/** get16/get32 helps in decoding integers from big endian order */
-static uint16_t get16(const void *ptr)
-{
-    const unsigned char *p = (const unsigned char *)ptr;
-    return ((uint16_t)p[0] << 8) | p[1];
-}
-
-static uint32_t get32(const void *ptr)
-{
-    const unsigned char *p = (const unsigned char *)ptr;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | p[3];
-}
-
-/** check if username is valid: 1 to 31 chars with letters, numbers, dot, dash, underscore */
-static int validate_username(const char *name)
-{
-    if (!name || !name[0])
-        return 0;
-    size_t len = strlen(name);
-    if (len >= USERNAME_LEN)
-        return 0;
-    for (size_t i = 0; i < len; i++)
-    {
-        char c = name[i];
-        if (!isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.')
-            return 0;
-    }
+    if(!*s||strlen(s)>31) return 0;
+    for(;*s;s++) if(!((*s>='a'&&*s<='z')||(*s>='A'&&*s<='Z')||
+       (*s>='0'&&*s<='9')||*s=='_'||*s=='-'||*s=='.')) return 0;
     return 1;
 }
-
-/** send udp broadcast on discovery port to find scheduler ip and tcp port */
-static int discover_scheduler(int discovery_port, char *out_ip, int *out_port)
+static void prompt(struct client *c)
 {
-    int udp_sock = discovery_socket(1, 1);
-    if (udp_sock < 0)
-        return -1;
-
-    struct discovery_packet req;
-    req.kind = DISCOVERY_REQUEST;
-    req.port = 0;
-    req.nonce = 0xABCD1234;
-
-    unsigned char in_buf[64];
-    struct sockaddr_in reply_addr;
-    socklen_t addr_len = sizeof(reply_addr);
-
-    printf("[CLIENT] Searching for scheduler on UDP port %d...\n", discovery_port);
-    for (int attempt = 0; attempt < 3; attempt++)
-    {
-        discovery_send(udp_sock, "255.255.255.255", (uint16_t)discovery_port, &req);
-
-        struct pollfd pfd;
-        pfd.fd = udp_sock;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        if (poll(&pfd, 1, 1500) > 0)
-        {
-            ssize_t recvd = recvfrom(udp_sock, in_buf, sizeof(in_buf), 0,
-                                     (struct sockaddr *)&reply_addr, &addr_len);
-            struct discovery_packet rep;
-            if (recvd == 16 && discovery_decode(in_buf, 16, &rep) == DISCOVERY_OK)
-            {
-                if (rep.kind == DISCOVERY_RESPONSE && rep.nonce == req.nonce)
-                {
-                    inet_ntop(AF_INET, &reply_addr.sin_addr, out_ip, INET_ADDRSTRLEN);
-                    *out_port = rep.port;
-                    close(udp_sock);
-                    return 0;
-                }
-            }
-        }
-    }
-    close(udp_sock);
-    return -1;
+    if(c->logged&&!c->pending&&!c->follow&&!c->eof&&!stop) printf("client> ");
 }
-
-/** connect to scheduler over tcp socket */
-static int connect_scheduler(const char *ip, int port)
+static uint64_t now_ms(void)
 {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0)
-        return -1;
-
-    struct sockaddr_in saddr;
-    memset(&saddr, 0, sizeof(saddr));
-    saddr.sin_family = AF_INET;
-    saddr.sin_port = htons((uint16_t)port);
-
-    if (inet_pton(AF_INET, ip, &saddr.sin_addr) <= 0)
-    {
-        close(sock);
-        return -1;
-    }
-
-    if (connect(sock, (struct sockaddr *)&saddr, sizeof(saddr)) < 0)
-    {
-        close(sock);
-        return -1;
-    }
-
-    return sock;
+    struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;
 }
-
-/** parse incoming packets from scheduler and print output */
-static int handle_server_packet(const struct protocol_message *msg, void *arg)
+static int send_msg(struct client *c,uint16_t type,const void *buf,size_t len)
 {
-    struct client_app *app = arg;
-    if (!msg)
-        return -1;
-
-    switch (msg->type)
-    {
-    case SCHED_REPLY:
-    {
-        // scheduler reply packet: contains err code, id, and text
-        if (msg->payload_len >= 10)
-        {
-            const unsigned char *p = (const unsigned char *)msg->payload;
-            uint32_t err = get32(p);
-            uint32_t id = get32(p + 4);
-            uint16_t tlen = get16(p + 8);
-            const char *text = (const char *)(p + 10);
-            if (err != 0)
-            {
-                printf("[ERROR] %.*s\n", (int)tlen, text);
-            }
-            else
-            {
-                if (id > 0)
-                    printf("[Job ID: %u] %.*s\n", id, (int)tlen, text);
-                else
-                    printf("%.*s\n", (int)tlen, text);
-            }
-        }
-        break;
+    struct protocol_message msg={type,++c->seq,buf,len};
+    int ret=transport_queue(&c->trans,&msg);
+    if(ret==TRANSPORT_OK) ret=transport_flush(&c->trans);
+    if(ret!=TRANSPORT_OK&&ret!=TRANSPORT_WOULD_BLOCK){c->broken=1;return -1;}
+    c->pending=msg.request_id;c->pending_type=type;c->deadline=now_ms()+10000;
+    return 0;
+}
+static int packet(const struct protocol_message *msg,void *arg)
+{
+    struct client *c=arg;
+    const unsigned char *p=(const unsigned char *)msg->payload;
+    if(msg->type==CLIENT_EVENT){
+        printf("\n[Event] %.*s\n",(int)msg->payload_len,(const char *)p);
+        prompt(c);return 0;
     }
-    case JOB_OUTPUT:
-    {
-        // streaming log output from running job
-        if (msg->payload_len > 8)
-        {
-            const char *out = (const char *)msg->payload + 8;
-            size_t out_len = msg->payload_len - 8;
-            fwrite(out, 1, out_len, stdout);
-            fflush(stdout);
+    if(msg->type==SCHED_REPLY){
+        uint32_t err,id;
+        unsigned long long bytes;
+        unsigned terminal;
+        if(msg->payload_len<10||get16(p+8)!=msg->payload_len-10){
+            fprintf(stderr,"[ERROR] Malformed scheduler reply\n");return -1;
+        }
+        if(msg->request_id!=c->pending) return 0;
+        err=get32(p);id=get32(p+4);
+        if(err) printf("[ERROR] %.*s\n",get16(p+8),(const char *)p+10);
+        else if(id) printf("[%s ID: %u] %.*s\n",c->pending_type==CRON_SUBMIT||
+                           c->pending_type==CRON_CANCEL?"Cron":"Job",id,get16(p+8),(const char *)p+10);
+        else printf("%.*s\n",get16(p+8),(const char *)p+10);
+        if(c->pending_type==CLIENT_LOGIN){
+            if(err){stop=1;return 0;}
+            c->logged=1;printf("Logged in as '%s'. Type 'help' for command list.\n",c->user);
+        }
+        if(c->pending_type==LOGS_QUERY&&!err){
+            char text[160];size_t n=get16(p+8);
+            if(n>=sizeof(text)) return -1;
+            memcpy(text,p+10,n);text[n]=0;
+            if(sscanf(text,"Logs snapshot bytes=%llu terminal=%u",&bytes,&terminal)!=2&&
+               sscanf(text,"Following logs bytes=%llu terminal=%u",&bytes,&terminal)!=2) return -1;
+            if(bytes>65536||terminal>1) return -1;
+            c->log_left=(size_t)bytes;c->log_terminal=(int)terminal;
+            // Snapshot ke saare bytes/footer padhe bina next command mat bhejna.
+            if(bytes||terminal) return 0;
+        }
+        if(err&&c->pending_type==LOGS_QUERY){c->follow=0;c->log_req=0;}
+        c->pending=0;prompt(c);return 0;
+    }
+    if(msg->type==LOGS_DATA){
+        if(msg->payload_len<12) return -1;
+        if(msg->request_id!=c->log_req||get32(p)!=c->log_job) return 0;
+        fwrite(p+12,1,msg->payload_len-12,stdout);
+        if(c->log_left){
+            size_t n=msg->payload_len-12;
+            c->log_left=n>=c->log_left?0:c->log_left-n;
+            // Active snapshot ka footer nahi aata, isliye byte count se finish hoga.
+            if(!c->log_left&&!c->log_terminal){c->pending=0;prompt(c);}
         }
         return 0;
     }
-    case LOGS_DATA:
-    {
-        if (msg->payload_len > 12)
-        {
-            const char *out = (const char *)msg->payload + 12;
-            size_t out_len = msg->payload_len - 12;
-            fwrite(out, 1, out_len, stdout);
-            fflush(stdout);
-        }
-        return 0;
-    }
-    case LOGS_END:
-    {
-        if (msg->payload_len > 8)
-            printf("\n%.*s\n", (int)(msg->payload_len - 8),
-                   (const char *)msg->payload + 8);
-        app->follow_mode = 0;
-        break;
-    }
-    case CLIENT_EVENT:
-    case JOB_COMPLETE:
-    case JOB_FAILED:
-    {
-        if (msg->payload_len > 0)
-            printf("\n[Event] %.*s\n", (int)msg->payload_len, (const char *)msg->payload);
-        break;
-    }
-    default:
-        break;
-    }
-
-    if (!app->follow_mode)
-    {
-        printf("client> ");
-        fflush(stdout);
+    if(msg->type==LOGS_END){
+        if(msg->payload_len<8) return -1;
+        if(msg->request_id!=c->log_req||get32(p)!=c->log_job) return 0;
+        printf("\n%.*s\n",(int)msg->payload_len-8,(const char *)p+8);
+        c->follow=0;c->log_req=0;c->pending=0;c->log_left=0;prompt(c);
     }
     return 0;
 }
-
-/** parse submit flags and send job request to scheduler */
-static void execute_submit(struct client_app *app, char *args)
+static void help(void)
 {
-    char path[256] = {0};
-    int cores = 1;
-    long long ram = 256;
-    int time_limit = 60;
-    int prio = 2;
-    int gpu = 0;
-    int group = 0, preemptible = 0;
-    uint32_t every = 0;
-    uint32_t dep_ids[64];
-    unsigned char dep_grp[64];
-    size_t dep_count = 0;
-
-    char *token = strtok(args, " \t\r\n");
-    if (!token)
-    {
-        printf("Usage: submit <path> -cores <n> -ram <MB> -time <s> -prio <1-3> [-gpu <n>]\n");
-        return;
+    puts("Commands:\n"
+         "  submit <path> -cores <n> -ram <MB> -time <sec> -prio <1-3>\n"
+         "    [-gpu <n>] [-group <id>] [-preemptible]\n"
+         "    [-depends-on <id,gID,...> | -every <sec>]\n"
+         "  nodes | status <id> | logs <id> [-f]\n"
+         "  cancel <id> | migrate <id> | crons | cancel-cron <id>\n"
+         "  help | quit | exit\nPaths containing spaces can be quoted.");
+}
+// Quotes ko shell mein execute nahi karna; bas ek path token banana hai.
+static int tokens(char *s,char **v,int max)
+{
+    int n=0;
+    char *r=s,*w=s;
+    while(*r){
+        char quote=0;
+        while(*r==' '||*r=='\t'||*r=='\r') r++;
+        if(!*r) break;
+        if(n==max) return -1;
+        v[n++]=w;
+        while(*r){
+            if(!quote&&(*r==' '||*r=='\t'||*r=='\r')) break;
+            if(*r=='\''||*r=='"'){
+                if(!quote){quote=*r++;continue;}
+                if(quote==*r){quote=0;r++;continue;}
+            }
+            *w++=*r++;
+        }
+        if(quote) return -1;
+        while(*r==' '||*r=='\t'||*r=='\r') r++;
+        *w++=0;
     }
-    strncpy(path, token, sizeof(path) - 1);
-
-    while ((token = strtok(NULL, " \t\r\n")) != NULL)
-    {
-        if (strcmp(token, "-cores") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                cores = atoi(token);
+    return n;
+}
+static int submit(struct client *c,int argc,char **v)
+{
+    const char *flags[]={"-cores","-ram","-time","-prio","-gpu","-group","-preemptible","-every","-depends-on"};
+    uint64_t val[8]={0},n;
+    uint32_t ids[64];unsigned char groups[64];size_t count=0;
+    unsigned seen=0;
+    unsigned char buf[2048],*p=buf;
+    size_t ulen=strlen(c->user),plen;
+    if(argc<2||(plen=strlen(v[1]))==0||plen>=512) return -1;
+    for(int i=2;i<argc;i++){
+        int f;
+        for(f=0;f<9;f++) if(!strcmp(v[i],flags[f])) break;
+        if(f==9||(seen&(1u<<f))) return -1;
+        seen|=1u<<f;
+        if(f==6){val[f]=1;continue;}
+        if(++i>=argc) return -1;
+        if(f==8){
+            char *item=v[i],*end;
+            while(*item){
+                if(count==64) return -1;
+                end=strchr(item,',');if(end) *end=0;
+                groups[count]=*item=='g';
+                if(!number(item+groups[count],1,UINT32_MAX,&n)) return -1;
+                ids[count++]=(uint32_t)n;
+                if(!end) break;
+                item=end+1;if(!*item) return -1;
+            }
+            if(!count) return -1;
+        }else{
+            uint64_t min=(f==4)?0:1,max=f==1?UINT64_MAX:UINT32_MAX;
+            if(f==3) max=3;
+            if(!number(v[i],min,max,&val[f])) return -1;
         }
-        else if (strcmp(token, "-ram") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                ram = atoll(token);
+    }
+    if((seen&15)!=15||((seen&(1u<<7))&&(seen&(1u<<8)))) return -1;
+    if(val[7]){put32(p,(uint32_t)val[7]);p+=4;}
+    put16(p,(uint16_t)ulen);p+=2;memcpy(p,c->user,ulen);p+=ulen;
+    put16(p,(uint16_t)plen);p+=2;memcpy(p,v[1],plen);p+=plen;
+    put32(p,(uint32_t)val[0]);p+=4;put64(p,val[1]);p+=8;
+    put32(p,(uint32_t)val[4]);p+=4;put32(p,(uint32_t)val[2]);p+=4;
+    *p++=(unsigned char)val[3];put32(p,(uint32_t)val[5]);p+=4;*p++=(unsigned char)val[6];
+    if(count){put16(p,(uint16_t)count);p+=2;
+        for(size_t i=0;i<count;i++){*p++=groups[i];put32(p,ids[i]);p+=4;}}
+    return send_msg(c,val[7]?CRON_SUBMIT:JOB_SUBMIT,buf,(size_t)(p-buf));
+}
+static void command(struct client *c,char *line)
+{
+    char *v[192];int n=tokens(line,v,192),type=0;
+    uint64_t id;unsigned char buf[5];
+    if(n==0){prompt(c);return;}
+    if(n<0) goto bad;
+    if(!strcmp(v[0],"submit")){if(submit(c,n,v)<0) goto bad;return;}
+    if(!strcmp(v[0],"help")&&n==1){help();prompt(c);return;}
+    if((!strcmp(v[0],"quit")||!strcmp(v[0],"exit"))&&n==1){stop=1;return;}
+    if(!strcmp(v[0],"nodes")&&n==1){send_msg(c,NODES_QUERY,NULL,0);return;}
+    if(!strcmp(v[0],"crons")&&n==1){send_msg(c,CRONS_QUERY,NULL,0);return;}
+    if(!strcmp(v[0],"status")) type=STATUS_QUERY;
+    else if(!strcmp(v[0],"cancel")) type=JOB_CANCEL;
+    else if(!strcmp(v[0],"migrate")) type=JOB_MIGRATE;
+    else if(!strcmp(v[0],"logs")) type=LOGS_QUERY;
+    else if(!strcmp(v[0],"cancel-cron")) type=CRON_CANCEL;
+    if(!type||n<2||!number(v[1],1,UINT32_MAX,&id)) goto bad;
+    if(n!=2&&(type!=LOGS_QUERY||n!=3||strcmp(v[2],"-f"))) goto bad;
+    put32(buf,(uint32_t)id);buf[4]=n==3;
+    if(send_msg(c,(uint16_t)type,buf,type==LOGS_QUERY?5:4)<0) return;
+    if(type==LOGS_QUERY){c->log_job=(uint32_t)id;c->log_req=c->pending;c->follow=n==3;}
+    return;
+bad:
+    puts("[ERROR] Usage: invalid command, flags or value. Type 'help' for syntax.");prompt(c);
+}
+static int connect_to(struct client *c)
+{
+    struct worker_endpoint ep;
+    struct sockaddr_in addr={0};
+    struct pollfd p;
+    int fd,flags,err=0;socklen_t len=sizeof(err);
+    puts("[CLIENT] Searching for scheduler...");
+    if(worker_find_scheduler_cancel(&c->cfg,&ep,&stop)!=0) return -1;
+    printf("[CLIENT] Connecting to %s:%d%s\n",ep.ip,ep.port,ep.used_fallback?" (fallback)":" (discovered)");
+    fd=socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) return -1;
+    flags=fcntl(fd,F_GETFL,0);
+    if(flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) goto fail;
+    addr.sin_family=AF_INET;addr.sin_port=htons((uint16_t)ep.port);
+    if(inet_pton(AF_INET,ep.ip,&addr.sin_addr)!=1) goto fail;
+    if(connect(fd,(struct sockaddr *)&addr,sizeof(addr))<0){
+        if(errno!=EINPROGRESS) goto fail;
+        p=(struct pollfd){fd,POLLOUT,0};
+        int ret=poll(&p,1,5000);
+        if(ret<=0||stop||getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len)<0||err) goto fail;
+    }
+    c->fd=fd;c->logged=0;c->broken=0;
+    if(transport_init(&c->trans,fd,0)!=TRANSPORT_OK) goto fail;
+    return send_msg(c,CLIENT_LOGIN,c->user,strlen(c->user));
+fail:
+    close(fd);return -1;
+}
+int main(int argc,char **argv)
+{
+    struct client c={.fd=-1,.cfg={.discovery_port=9999}};
+    uint64_t n;int have_user=0,have_discovery=0;
+    struct sigaction sa={0};
+    setvbuf(stdout,NULL,_IONBF,0);
+    // Stdio ki hidden read-ahead buffer se poll ko commands miss nahi hone dene.
+    setvbuf(stdin,NULL,_IONBF,0);
+    for(int i=1;i<argc;i++){
+        if(!strcmp(argv[i],"-user")&&!have_user&&i+1<argc){
+            const char *s=argv[++i];have_user=1;
+            if(!username(s)) goto usage;
+            strcpy(c.user,s);
+        }else if(!strcmp(argv[i],"-discovery-port")&&!have_discovery&&i+1<argc){
+            have_discovery=1;if(!number(argv[++i],1,65535,&n)) goto usage;c.cfg.discovery_port=(int)n;
+        }else if(argv[i][0]!='-'&&!c.cfg.has_fallback&&i+1<argc){
+            struct in_addr addr;
+            if(inet_pton(AF_INET,argv[i],&addr)!=1||!number(argv[i+1],1,65535,&n)) goto usage;
+            strcpy(c.cfg.scheduler_ip,argv[i]);c.cfg.scheduler_port=(int)n;c.cfg.has_fallback=1;i++;
+        }else goto usage;
+    }
+    while(!username(c.user)){
+        char buf[256];printf("Username: ");
+        if(!fgets(buf,sizeof(buf),stdin)) return 1;
+        size_t len=strcspn(buf,"\r\n");
+        if(!strchr(buf,'\n')&&!feof(stdin)){int ch;while((ch=getchar())!='\n'&&ch!=EOF){} len=sizeof(buf);}
+        if(len<sizeof(c.user)){memcpy(c.user,buf,len);c.user[len]=0;}
+        else c.user[0]=0;
+        if(!username(c.user)) puts("Invalid username. Use 1-31 ASCII letters, digits, '.', '_' or '-'.");
+    }
+    active=&c;sa.sa_handler=interrupted;sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT,&sa,NULL);sigaction(SIGTERM,&sa,NULL);signal(SIGPIPE,SIG_IGN);
+    if(connect_to(&c)<0){fprintf(stderr,"[ERROR] Scheduler discovery/connection failed\n");return 1;}
+    while(!stop){
+        struct pollfd p[2];
+        if(detach){
+            unsigned char buf[4];detach=0;c.follow=0;c.log_req=0;c.log_left=0;
+            put32(buf,c.log_job);send_msg(&c,LOGS_UNFOLLOW,buf,4);
+            puts("\n[Detached from log stream]");
         }
-        else if (strcmp(token, "-time") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                time_limit = atoi(token);
+        // Ek request pending ho toh stdin ka agla byte bhi mat consume karo.
+        p[0]=(struct pollfd){c.eof||c.pending||c.follow?-1:STDIN_FILENO,POLLIN,0};
+        p[1]=(struct pollfd){c.fd,POLLIN|(transport_wants_write(&c.trans)?POLLOUT:0),0};
+        int ret=poll(p,2,200);
+        if(ret<0){if(errno==EINTR) continue;break;}
+        if(p[1].revents&(POLLIN|POLLHUP|POLLERR)){
+            ret=transport_read(&c.trans,packet,&c);
+            if(ret!=TRANSPORT_OK&&ret!=TRANSPORT_WOULD_BLOCK) c.broken=1;
         }
-        else if (strcmp(token, "-prio") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                prio = atoi(token);
+        if(p[1].revents&POLLOUT){
+            ret=transport_flush(&c.trans);
+            if(ret!=TRANSPORT_OK&&ret!=TRANSPORT_WOULD_BLOCK) c.broken=1;
         }
-        else if (strcmp(token, "-gpu") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                gpu = atoi(token);
+        if(c.pending&&now_ms()>=c.deadline){
+            puts("[ERROR] Scheduler reply timed out; command outcome is unknown.");c.broken=1;
         }
-        else if (strcmp(token, "-group") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                group = atoi(token);
+        if(c.broken){
+            transport_free(&c.trans);close(c.fd);c.fd=-1;
+            c.pending=0;c.follow=0;c.log_req=0;c.log_left=0;c.len=0;c.discard=0;
+            puts("\n[Disconnected; pending commands will NOT be replayed. Reconnecting...]");
+            if(c.eof||stop) break;
+            if(connect_to(&c)<0){
+                if(stop) break;
+                // Scheduler restart mein busy loop na ho; next attempt bounded wait ke baad.
+                poll(NULL,0,500);c.broken=1;
+            }
+            continue;
         }
-        else if (strcmp(token, "-preemptible") == 0)
-        {
-            preemptible = 1;
-        }
-        else if (strcmp(token, "-every") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-                every = (uint32_t)atoi(token);
-        }
-        else if (strcmp(token, "-depends-on") == 0)
-        {
-            token = strtok(NULL, " \t\r\n");
-            if (token)
-            {
-                char *save = NULL, *item = strtok_r(token, ",", &save);
-                while (item && dep_count < 64)
-                {
-                    dep_grp[dep_count] = (item[0] == 'g' || item[0] == 'G') ? 1 : 0;
-                    dep_ids[dep_count] = (uint32_t)atoi(dep_grp[dep_count] ? item + 1 : item);
-                    dep_count++;
-                    item = strtok_r(NULL, ",", &save);
-                }
+        if(p[0].revents&(POLLIN|POLLHUP)){
+            char ch;ssize_t got=read(STDIN_FILENO,&ch,1);
+            if(got==0){
+                c.eof=1;
+                if(c.len&&!c.discard){c.line[c.len]=0;command(&c,c.line);c.len=0;}
+            }else if(got<0){if(errno!=EINTR&&errno!=EAGAIN) break;}
+            else if(ch=='\n'){
+                if(c.discard){puts("[ERROR] Input too long");c.discard=0;prompt(&c);}
+                else {c.line[c.len]=0;command(&c,c.line);}
+                c.len=0;
+            }else if(!c.discard){
+                if(ch==0||c.len==sizeof(c.line)-1){c.discard=1;c.len=0;}
+                else c.line[c.len++]=ch;
             }
         }
+        if(c.eof&&!c.pending&&!transport_wants_write(&c.trans)) break;
     }
-
-        // pack payload matching scheduler format: u16 user + u16 path + 26 bytes resources
-        size_t ulen = strlen(app->username);
-        size_t plen = strlen(path);
-        size_t dep_bytes = dep_count ? (2 + dep_count * 5) : 0;
-        size_t cron_bytes = every ? 4 : 0;
-        size_t payload_len = cron_bytes + 2 + ulen + 2 + plen + 26 + dep_bytes;
-        unsigned char *payload = malloc(payload_len);
-        if (!payload)
-        {
-            printf("Out of memory\n");
-            return;
-        }
-
-        unsigned char *p = payload;
-        if (every)
-        {
-            put32(p, every);
-            p += 4;
-        }
-        put16(p, (uint16_t)ulen);
-        p += 2;
-        memcpy(p, app->username, ulen);
-        p += ulen;
-
-        put16(p, (uint16_t)plen);
-        p += 2;
-        memcpy(p, path, plen);
-        p += plen;
-
-        put32(p, (uint32_t)cores);
-        p += 4;
-        put64(p, (uint64_t)ram);
-        p += 8;
-        put32(p, (uint32_t)gpu);
-        p += 4;
-        put32(p, (uint32_t)time_limit);
-        p += 4;
-        *p++ = (unsigned char)prio;
-        put32(p, (uint32_t)group);
-        p += 4;
-        *p++ = (unsigned char)preemptible;
-        if (dep_count)
-        {
-            put16(p, (uint16_t)dep_count);
-            p += 2;
-            for (size_t i = 0; i < dep_count; i++)
-            {
-                *p++ = dep_grp[i];
-                put32(p, dep_ids[i]);
-                p += 4;
-            }
-        }
-
-        struct protocol_message pmsg;
-        memset(&pmsg, 0, sizeof(pmsg));
-        pmsg.type = every ? CRON_SUBMIT : JOB_SUBMIT;
-        pmsg.request_id = ++app->next_req_id;
-        pmsg.payload = (const void *)payload;
-        pmsg.payload_len = payload_len;
-
-        transport_queue(&app->trans, &pmsg);
-        transport_flush(&app->trans);
-        free(payload);
-}
-
-/** send status query packet for job id */
-static void execute_status(struct client_app *app, char *args)
-{
-    char *token = strtok(args, " \t\r\n");
-    if (!token)
-    {
-        printf("Usage: status <job_id>\n");
-        return;
-    }
-    uint32_t jid = (uint32_t)atoi(token);
-    unsigned char payload[4];
-    put32(payload, jid);
-
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = STATUS_QUERY;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = (const void *)payload;
-    pmsg.payload_len = sizeof(payload);
-
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-/** send nodes query packet to get worker list */
-static void execute_nodes(struct client_app *app)
-{
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = NODES_QUERY;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = NULL;
-    pmsg.payload_len = 0;
-
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-/** send logs query packet: logs <job_id> [-f] */
-static void execute_logs(struct client_app *app, char *args)
-{
-    char *token = strtok(args, " \t\r\n");
-    if (!token)
-    {
-        printf("Usage: logs <job_id> [-f]\n");
-        return;
-    }
-    uint32_t jid = (uint32_t)atoi(token);
-    int follow = 0;
-    token = strtok(NULL, " \t\r\n");
-    if (token && strcmp(token, "-f") == 0)
-    {
-        follow = 1;
-        app->follow_mode = 1;
-        app->follow_job_id = (int)jid;
-        printf("[Streaming logs for Job %u (Ctrl+C to detach)]\n", jid);
-    }
-
-    unsigned char payload[5];
-    put32(payload, jid);
-    payload[4] = (unsigned char)follow;
-
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = LOGS_QUERY;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = (const void *)payload;
-    pmsg.payload_len = sizeof(payload);
-
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-/** send cancel packet for job id */
-static void execute_cancel(struct client_app *app, char *args)
-{
-    char *token = strtok(args, " \t\r\n");
-    if (!token)
-    {
-        printf("Usage: cancel <job_id>\n");
-        return;
-    }
-    uint32_t jid = (uint32_t)atoi(token);
-    unsigned char payload[4];
-    put32(payload, jid);
-
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = JOB_CANCEL;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = (const void *)payload;
-    pmsg.payload_len = sizeof(payload);
-
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-/** send migrate packet for job id */
-static void execute_migrate(struct client_app *app, char *args)
-{
-    char *token = strtok(args, " \t\r\n");
-    if (!token)
-    {
-        printf("Usage: migrate <job_id>\n");
-        return;
-    }
-    uint32_t jid = (uint32_t)atoi(token);
-    unsigned char payload[4];
-    put32(payload, jid);
-
-    struct protocol_message pmsg;
-    memset(&pmsg, 0, sizeof(pmsg));
-    pmsg.type = JOB_MIGRATE;
-    pmsg.request_id = ++app->next_req_id;
-    pmsg.payload = (const void *)payload;
-    pmsg.payload_len = sizeof(payload);
-
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-static void execute_crons(struct client_app *app)
-{
-    struct protocol_message pmsg = {CRONS_QUERY, ++app->next_req_id, NULL, 0};
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-static void execute_cancel_cron(struct client_app *app, char *args)
-{
-    char *token = strtok(args, " \t\r\n");
-    unsigned char payload[4];
-    if (!token)
-    {
-        printf("Usage: cancel-cron <cron_id>\n");
-        return;
-    }
-    put32(payload, (uint32_t)atoi(token));
-    struct protocol_message pmsg = {CRON_CANCEL, ++app->next_req_id, (const void *)payload, 4};
-    transport_queue(&app->trans, &pmsg);
-    transport_flush(&app->trans);
-}
-
-/** print help menu with available commands */
-static void print_help(void)
-{
-    printf("Commands available:\n"
-           "  submit <path> -cores <n> -ram <MB> -time <s> -prio <1-3> [-gpu <n>]\n"
-           "  nodes\n"
-           "  status <job_id>\n"
-           "  logs <job_id> [-f]\n"
-           "  cancel <job_id>\n"
-           "  migrate <job_id>\n"
-           "  crons\n"
-           "  cancel-cron <cron_id>\n"
-           "  help\n"
-           "  exit / quit\n");
-}
-
-/** parse user typed line and call corresponding command */
-static void process_cli_command(struct client_app *app, char *line)
-{
-    while (*line && isspace((unsigned char)*line))
-        line++;
-    if (!*line)
-    {
-        printf("client> ");
-        fflush(stdout);
-        return;
-    }
-
-    char *cmd = strtok(line, " \t\r\n");
-    char *rest = strtok(NULL, "");
-
-    if (strcmp(cmd, "nodes") == 0)
-    {
-        execute_nodes(app);
-    }
-    else if (strcmp(cmd, "submit") == 0)
-    {
-        execute_submit(app, rest);
-    }
-    else if (strcmp(cmd, "status") == 0)
-    {
-        execute_status(app, rest);
-    }
-    else if (strcmp(cmd, "logs") == 0)
-    {
-        execute_logs(app, rest);
-    }
-    else if (strcmp(cmd, "cancel") == 0)
-    {
-        execute_cancel(app, rest);
-    }
-    else if (strcmp(cmd, "migrate") == 0)
-    {
-        execute_migrate(app, rest);
-    }
-    else if (strcmp(cmd, "help") == 0)
-    {
-        print_help();
-        printf("client> ");
-        fflush(stdout);
-    }
-    else if (strcmp(cmd, "crons") == 0)
-    {
-        execute_crons(app);
-    }
-    else if (strcmp(cmd, "cancel-cron") == 0)
-    {
-        execute_cancel_cron(app, rest);
-    }
-    else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0)
-    {
-        app->running = 0;
-    }
-    else
-    {
-        printf("Unknown command: %s. Type 'help' for usage.\nclient> ", cmd);
-        fflush(stdout);
-    }
-}
-
-int main(int argc, char **argv)
-{
-    char scheduler_ip[INET_ADDRSTRLEN] = "127.0.0.1";
-    int scheduler_port = 0;
-    int discovery_port = DEFAULT_DISCOVERY_PORT;
-    char username_input[USERNAME_LEN] = {0};
-
-    // check command line flags for username, discovery port, ip and port
-    for (int i = 1; i < argc; i++)
-    {
-        if (strcmp(argv[i], "-user") == 0 && i + 1 < argc)
-        {
-            strncpy(username_input, argv[++i], sizeof(username_input) - 1);
-        }
-        else if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc)
-        {
-            discovery_port = atoi(argv[++i]);
-        }
-        else if (argv[i][0] != '-')
-        {
-            strncpy(scheduler_ip, argv[i], sizeof(scheduler_ip) - 1);
-            if (i + 1 < argc && argv[i + 1][0] != '-')
-            {
-                scheduler_port = atoi(argv[++i]);
-            }
-        }
-    }
-
-    // if username not given on command line, prompt user
-    while (!validate_username(username_input))
-    {
-        printf("Username: ");
-        fflush(stdout);
-        if (!fgets(username_input, sizeof(username_input), stdin))
-            return 1;
-
-        size_t len = strlen(username_input);
-        if (len > 0 && username_input[len - 1] == '\n')
-            username_input[len - 1] = '\0';
-        if (!validate_username(username_input))
-        {
-            printf("Invalid username. 1-31 alphanumeric, '.', '-' and '_' characters allowed.\n");
-        }
-    }
-
-    // if scheduler port not given, use udp discovery to find it
-    if (scheduler_port == 0)
-    {
-        if (discover_scheduler(discovery_port, scheduler_ip, &scheduler_port) != 0)
-        {
-            fprintf(stderr, "[CLIENT] Discovery failed. Defaulting to 127.0.0.1:8080\n");
-            scheduler_port = 8080;
-        }
-        else
-        {
-            printf("[CLIENT] Discovered scheduler at %s:%d\n", scheduler_ip, scheduler_port);
-        }
-    }
-
-    // connect to scheduler over tcp
-    printf("[CLIENT] Connecting to scheduler at %s:%d...\n", scheduler_ip, scheduler_port);
-    int sock = connect_scheduler(scheduler_ip, scheduler_port);
-    if (sock < 0)
-    {
-        fprintf(stderr, "[CLIENT] Failed to connect: %s\n", strerror(errno));
-        return 1;
-    }
-
-    struct client_app app;
-    memset(&app, 0, sizeof(app));
-    app.server_fd = sock;
-    strncpy(app.username, username_input, sizeof(app.username) - 1);
-    app.logged_in = 1;
-    app.running = 1;
-    global_app = &app;
-
-    signal(SIGINT, sigint_handler);
-    signal(SIGPIPE, SIG_IGN);
-
-    transport_init(&app.trans, sock, 0);
-    transport_set_nonblocking(&app.trans);
-
-    // send login packet as first message so scheduler knows our username
-    struct protocol_message login_msg;
-    memset(&login_msg, 0, sizeof(login_msg));
-    login_msg.type = CLIENT_LOGIN;
-    login_msg.request_id = ++app.next_req_id;
-    login_msg.payload = app.username;
-    login_msg.payload_len = strlen(app.username);
-    transport_queue(&app.trans, &login_msg);
-    transport_flush(&app.trans);
-
-    printf("\nLogged in as '%s'. Type 'help' for command list.\nclient> ", app.username);
-    fflush(stdout);
-
-    // dual poll loop to watch both stdin and server socket
-    struct pollfd pfds[2];
-    char cmd_buf[MAX_CMD_LEN];
-
-    while (app.running)
-    {
-        if (app.unfollow_pending)
-        {
-            unsigned char ubuf[4];
-            struct protocol_message umsg = {0};
-            app.unfollow_pending = 0;
-            put32(ubuf, (uint32_t)app.follow_job_id);
-            umsg.type = LOGS_UNFOLLOW;
-            umsg.request_id = ++app.next_req_id;
-            umsg.payload = (const void *)ubuf;
-            umsg.payload_len = sizeof(ubuf);
-            transport_queue(&app.trans, &umsg);
-            transport_flush(&app.trans);
-            printf("\n[Detached from log stream]\nclient> ");
-            fflush(stdout);
-        }
-        pfds[0].fd = STDIN_FILENO;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-
-        pfds[1].fd = app.server_fd;
-        pfds[1].events = POLLIN;
-        if (transport_wants_write(&app.trans))
-            pfds[1].events |= POLLOUT;
-        pfds[1].revents = 0;
-
-        int ret = poll(pfds, 2, 200);
-        if (ret < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-
-        // read data from scheduler socket
-        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))
-        {
-            int tret = transport_read(&app.trans, handle_server_packet, &app);
-            if (tret == TRANSPORT_CLOSED || tret == TRANSPORT_IO || tret == TRANSPORT_PROTOCOL)
-            {
-                printf("\n[Disconnected from scheduler]\n");
-                break;
-            }
-        }
-
-        // flush pending outgoing bytes
-        if (pfds[1].revents & POLLOUT)
-        {
-            transport_flush(&app.trans);
-        }
-
-        // read and process user command from stdin
-        if ((pfds[0].revents & POLLIN) && !app.follow_mode)
-        {
-            if (fgets(cmd_buf, sizeof(cmd_buf), stdin))
-            {
-                process_cli_command(&app, cmd_buf);
-            }
-            else
-            {
-                printf("\nExiting.\n");
-                break;
-            }
-        }
-    }
-
-    transport_free(&app.trans);
-    close(sock);
+    if(c.fd>=0){transport_free(&c.trans);close(c.fd);}
     return 0;
+usage:
+    fprintf(stderr,"Usage: client [IPv4 port] [-user name] [-discovery-port port]\n");return 1;
 }
