@@ -125,11 +125,11 @@ static int nodes(struct peer *p,uint64_t req)
                    w->id,worker_state_name(w->state),free_res.cores,w->total.cores,
                    free_res.ram,w->total.ram,free_res.gpu,w->total.gpu,w->jobs,w->reserved_jobs,w->load);
         if(n<0||(size_t)n>=sizeof(buf)-used)
-            return reply(p,req,S_BUFFER_SMALL,0,"nodes response too large; use service API pagination");
+            return reply(p,req,S_BUFFER_SMALL,0,"nodes response exceeds size limit");
         used+=(size_t)n;
     }
     buf[used]=0;
-    return reply(p,req,S_OK,0,buf);
+    return reply(p,req,S_OK,0,used?buf:"No workers registered");
 }
 
 int server_message(const struct protocol_message *msg,void *arg)
