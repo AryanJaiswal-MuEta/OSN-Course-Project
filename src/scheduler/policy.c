@@ -31,14 +31,14 @@ int sched_pick_next(const struct scheduler *s,enum sched_policy policy,
         // skip karo, taaki uske peeche wali job abhi chal sake.
         if(prio>=best_prio) continue;
         w=sched_fit(s,j);
-        if(!w) continue;
+        if(!w||w->dispatch_blocked) continue;
         best=j;
         target=w;
         best_prio=prio;
         if(prio==1) break;
     }
     if(!queued) return S_NOT_FOUND;
-    if(!target) return S_NO_RESOURCE;
+    if(!target||target->dispatch_blocked) return S_NO_RESOURCE;
     out->job_id=best->id;
     out->worker_id=target->id;
     return S_OK;
@@ -62,10 +62,10 @@ int sched_dispatch_next(struct scheduler *s,enum sched_policy policy,
             if(sched_quota_skip(s,j)) continue;
             queued=1;
             w=sched_fit(s,j);
-            if(w){out->job_id=j->id;out->worker_id=w->id;return S_OK;}
+            if(w&&!w->dispatch_blocked){out->job_id=j->id;out->worker_id=w->id;return S_OK;}
             // Isi urgent job ka no-fit pehle handle karo. Saari lower-priority
             // jobs start karne ke baad alag preemption pass lagana galat order hai.
-            if(prio==1&&!j->artifact_pending&&!j->preempt_worker){
+            if(!w&&prio==1&&!j->artifact_pending&&!j->preempt_worker){
                 err=sched_preempt_ordered(s,j->id,now,policy,&worker_id);
                 if(err!=S_OK&&err!=S_NO_RESOURCE&&err!=S_BAD_STATE) return err;
             }

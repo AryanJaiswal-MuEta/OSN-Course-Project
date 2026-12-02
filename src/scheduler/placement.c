@@ -57,7 +57,9 @@ const struct worker *sched_fit(const struct scheduler *s,const struct job *j)
     const struct worker *w,*best=NULL;
     if(j->artifact_pending) return NULL;
     for(w=s->workers;w;w=w->next){
-        if(w->dispatch_blocked||!worker_fits(w,j->req.need)||(w->preempt_for&&w->preempt_for!=j->id)) continue;
+        if(!worker_fits(w,j->req.need)||(w->preempt_for&&w->preempt_for!=j->id)) continue;
+        // Keep a preferred cache hit through temporary transport backpressure.
+        if(w->dispatch_blocked&&!sched_cached(w,j->content)) continue;
         if(j->preempt_worker&&w->id!=j->preempt_worker) continue;
         if(best&&j->migrated_from){
             if(w->id==j->migrated_from&&best->id!=j->migrated_from) continue;

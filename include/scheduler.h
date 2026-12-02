@@ -63,6 +63,7 @@ struct sched_dep { int id; int group; };
 void sched_note(struct scheduler *s,const char *fmt,...);
 int sched_priority(const struct job *j,uint64_t now);
 int sched_quota_skip(const struct scheduler *s,const struct job *j);
+/* A preferred cached worker may still be blocked on transport. */
 const struct worker *sched_fit(const struct scheduler *s,const struct job *j);
 int sched_job_eligible(const struct scheduler *s,const struct job *j);
 int job_add_deps(struct scheduler *s,const struct job_req *req,

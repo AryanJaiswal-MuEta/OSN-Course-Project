@@ -110,7 +110,16 @@ static void child_run(struct runner *r,struct run_job *j,char *const args[],int 
     lim.rlim_cur=(rlim_t)j->req.time_limit;
     lim.rlim_max=lim.rlim_cur+1;
     if(setrlimit(RLIMIT_CPU,&lim)<0) child_error(err_fd,4);
-    lim.rlim_cur=lim.rlim_max=(rlim_t)((uint64_t)j->req.need.ram*1048576);
+    rlim_t address_space=(rlim_t)((uint64_t)j->req.need.ram*1048576);
+#ifdef __linux__
+    // Leave room for mappings and allocation granularity. The poll loop
+    // enforces the requested resident limit before this address-space backstop.
+    const rlim_t headroom=32*1048576;
+    if(getrlimit(RLIMIT_AS,&lim)<0) child_error(err_fd,4);
+    address_space=address_space>RLIM_INFINITY-headroom?RLIM_INFINITY:address_space+headroom;
+    if(lim.rlim_max!=RLIM_INFINITY&&address_space>lim.rlim_max) address_space=lim.rlim_max;
+#endif
+    lim.rlim_cur=lim.rlim_max=address_space;
     if(setrlimit(RLIMIT_AS,&lim)<0) child_error(err_fd,4);
     // NPROC user-wide hota hai, har job ke liye separate 64 slots nahi milte.
     lim.rlim_cur=lim.rlim_max=64;
@@ -298,7 +307,7 @@ int runner_poll(struct runner *r,output_fn output,void *arg)
                     if(kill(-j->pid,SIGKILL)<0&&errno!=ESRCH) return -1;
                     j->stop=STOP_TIMEOUT;
                 }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
                 else if(j->usage.ram>j->req.need.ram){
                     if(kill(-j->pid,SIGKILL)<0&&errno!=ESRCH) return -1;
                     j->stop=STOP_MEMORY;

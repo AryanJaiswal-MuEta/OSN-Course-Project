@@ -125,7 +125,7 @@ Each scheduling pass follows the question's order:
 3. Order by submission under FIFO, or effective priority then submission age under PRIORITY.
 4. For each job, apply its preemption hold, then the conditional user quota.
 5. Find ALIVE workers with enough free cores, RAM and GPU slots. Exclude SUSPECTED, DEAD and DRAINING workers. After migration, prefer a different worker when one qualifies.
-6. Choose idle before busy, then cached content, lower CPU load, and fewer jobs. Pending reservations also remain accounted for.
+6. Choose idle before busy, then cached content, lower CPU load, and fewer jobs. Pending reservations count toward placement. If the preferred worker has the executable cached and its connection is busy, wait for that connection to become writable.
 7. If nothing fits, a priority-1 job tries preemption before the next candidate. FIFO stops at its blocked head; PRIORITY can continue to other jobs.
 8. After selecting a worker, send saved checkpoint state first, then the executable or cache reference. For transferred files, wait for executable readiness before assignment.
 
@@ -137,7 +137,7 @@ Workers send heartbeats every two seconds. A missed heartbeat marks a worker SUS
 
 Each job runs in `/tmp/osn_job_<id>`. The worker prepares its files, drops supplementary groups/GID/UID when running as root, applies resource limits, and starts the program using `fork()` and `execvp()`.
 
-Limits include CPU time, address space, a wall-clock timeout and `RLIMIT_NPROC=64`. The process limit is shared per user, rather than giving each job 64 independent slots. macOS uses sampled resident memory enforcement where address-space limits are ineffective. Cores and GPUs are bookkeeping; reserving several cores does not automatically parallelize a program.
+Limits include CPU time, address space, a wall-clock timeout and `RLIMIT_NPROC=64`. The process limit is shared per user. The worker samples the job leader's resident memory on Linux and macOS and stops the job if it exceeds the requested RAM. On Linux, the address-space ceiling includes up to 32 MiB of headroom for virtual mappings and allocation granularity. Cores and GPUs are bookkeeping; reserving several cores does not automatically parallelize a program.
 
 Linux telemetry reads `/proc`; macOS uses `proc_pidinfo()`. Status includes live RAM, peak RAM, page faults and CPU time. Failure reasons distinguish setup/exec errors, nonzero exit codes, signals, timeouts and requested stops.
 
