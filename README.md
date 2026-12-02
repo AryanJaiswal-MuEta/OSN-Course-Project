@@ -285,7 +285,7 @@ src/worker/    execution, limits, telemetry, cache and checkpoints
 src/client/    interactive commands, events and output following
 ```
 
-Keep these together. `.gitignore` excludes generated binaries, editor files and local working material; `.gitattributes` keeps source line endings consistent. Rebuild with `make all`, and remove generated executables/object files with `make clean`.
+Copy `src/`, `include/`, `Makefile` and `README.md` together into the final repository. Rebuild with `make all`, and remove generated executables/object files with `make clean`.
 
 The repository is a source-only package. It does not require Python, Docker or the development test harness to build or run. The standalone handoff documents have been consolidated here. Build outputs, test artifacts, editor settings, screenshots and local planning notes are not part of the submission.
 
